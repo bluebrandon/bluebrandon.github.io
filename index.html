@@ -1,0 +1,1127 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Infinite backrooms</title>
+<meta name="claude:search" content="A real-time WebGL shader that renders an endless, procedurally generated Backrooms: low offices with pale yellow ribbed wallpaper and fluorescent strips, mixed with tall cream plaster halls with round downlights, arched doorways, low ledges and thick pillars, over damp carpet. The camera wanders on its own, or you drag to look and use WASD to walk. Level 0 liminal-space raymarcher with narrow hallways and separate VHS and CRT filters: curved glass, scanlines, tape wobble and a camcorder timecode.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one full-bleed canvas, a small caption bottom-left that fades after a few seconds. */
+:root {
+  --bg: #1b1708;
+  --fg: #f1e7b4;
+  --muted: #cdbf86;
+  --panel: rgba(27, 23, 8, 0.72);
+  --edge: rgba(241, 231, 180, 0.22);
+  --bg-crt: #050403;
+  --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #120f05; --fg: #f1e7b4; --muted: #c2b479; color-scheme: dark; }
+}
+:root[data-theme="dark"] { --bg: #120f05; --fg: #f1e7b4; --muted: #c2b479; color-scheme: dark; }
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); overflow: hidden; }
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: var(--bg); touch-action: none; cursor: grab; }
+#stage.drag { cursor: grabbing; }
+#hud {
+  position: fixed; left: 0; bottom: 0;
+  padding: 12px max(16px, env(safe-area-inset-left, 0px)) calc(14px + env(safe-area-inset-bottom, 0px));
+  display: flex; flex-direction: column; gap: 6px; max-width: 100%;
+  font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.04em;
+  color: var(--fg); text-shadow: 0 1px 3px rgba(0,0,0,0.65);
+  transition: opacity 1.2s ease; pointer-events: none;
+}
+#hud.dim { opacity: 0.0; }
+#hud b { font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; }
+#hud span { color: var(--muted); }
+#ctl { position: fixed; right: 0; top: env(safe-area-inset-top, 0px); margin: 12px max(16px, env(safe-area-inset-right, 0px)) 0 0; display: flex; gap: 8px; }
+.pill {
+  font: 600 11px var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--fg); background: var(--panel); border: 1px solid var(--edge); border-radius: 4px;
+  padding: 6px 10px; cursor: pointer;
+}
+.pill:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+#vhs[aria-pressed="false"], #crt[aria-pressed="false"] { opacity: 0.6; }
+#err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 24px max(16px, env(safe-area-inset-left, 0px)); text-align: center; font: 13px/1.5 var(--font-mono); white-space: pre-wrap; color: var(--fg); }
+</style>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Inter:wght@400;600&family=VT323&display=swap">
+
+<canvas id="stage" aria-label="Endless yellow office rooms rendered in real time"></canvas>
+<div id="ctl"><button id="vhs" class="pill" type="button" aria-pressed="true">VHS</button><button id="crt" class="pill" type="button" aria-pressed="false">CRT</button><button id="mode" class="pill" type="button">Auto-wander</button></div>
+<div id="hud"><b>Level 0</b><span>drag to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
+<div id="err"></div>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+out vec4 fragColor;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uPos;      // camera, local to origin
+uniform vec2  uAng;      // yaw, pitch
+uniform ivec2 uOrgC;     // origin in wall cells (multiple of 6)
+uniform ivec2 uOrgL;     // origin in light cells
+uniform ivec2 uOrgT;     // origin in ceiling tiles
+uniform int   uDebug;
+
+const float C     = 8.0;    // wall grid cell, metres
+const float WT    = 0.16;   // wall half thickness
+const float HWH   = 1.05;   // office half wall height
+const float TILE  = 0.8;    // ceiling tile
+const float LX    = 3.2;    // fixture spacing
+const float LZ    = 2.4;
+const float LOX   = 0.8;    // fixture grid offset, chosen so fixtures never straddle a wall cell border
+const float LOZ   = 1.2;
+const float OFFH  = 2.75;   // office ceiling
+const float HALLR = 0.62;   // zones (2x2 wall cells) above this value are tall halls
+const float CORRR = 0.42;   // zones from here up to HALLR are narrow hallways
+const float CHW   = 1.2;    // hallway half width
+
+// ---------- hashing (twin lives in the JS for collision) ----------
+uint ihash(uint x){
+  x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
+}
+float hf(ivec2 p, uint salt){
+  uint h = ihash(uint(p.x) * 0x9E3779B1u ^ ihash(uint(p.y) * 0x85EBCA6Bu + salt * 0xC2B2AE35u));
+  return float(h >> 8u) * (1.0 / 16777216.0);
+}
+float vn(vec2 q, ivec2 off, uint salt){
+  vec2 i = floor(q), f = fract(q);
+  f = f * f * (3.0 - 2.0 * f);
+  ivec2 b = ivec2(i) + off;
+  float a = hf(b, salt), c = hf(b + ivec2(1,0), salt), d = hf(b + ivec2(0,1), salt), e = hf(b + ivec2(1,1), salt);
+  return mix(mix(a, c, f.x), mix(d, e, f.x), f.y);
+}
+
+// ---------- zones: each 2x2 block of wall cells is an office or a tall hall ----------
+float zoneR(ivec2 cell){ return hf(ivec2(floor(vec2(cell) * 0.5)), 100u); }
+float heightR(float r){ return r < HALLR ? OFFH : 4.8 + 1.7 * (r - HALLR) / (1.0 - HALLR); }
+float zoneH(ivec2 cell){ return heightR(zoneR(cell)); }
+bool isCorr(float r){ return r >= CORRR && r < HALLR; }
+bool armOpen(ivec2 zl, int o){ return hf(zl, 130u + uint(o)) < 0.6; }
+ivec2 zoneOf(ivec2 cell){ return ivec2(floor(vec2(cell) * 0.5)); }
+float sdb(vec2 q, vec2 he){ vec2 d = abs(q) - he; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }
+
+// ---------- geometry ----------
+void edgeD(vec3 p, int o, int li, int si, inout float best, inout float mat){
+  ivec2 id = ivec2(li, si);
+  uint uo = uint(o);
+  float r = hf(id, 11u + uo);
+  bool zb = (li & 1) == 0;                      // this line is on a zone border
+  if (r < 0.26 && !zb) return;
+  // the two cells this wall separates; it rises to the taller of their ceilings
+  ivec2 ca = (o == 0) ? ivec2(li - 1, si) : ivec2(si, li - 1);
+  ivec2 cb = (o == 0) ? ivec2(li, si)     : ivec2(si, li);
+  float ra = zoneR(ca), rb = zoneR(cb);
+  float h = max(heightR(ra), heightR(rb));
+  float hlow = min(heightR(ra), heightR(rb));
+  bool hall = max(ra, rb) >= HALLR;
+  bool ca_c = isCorr(ra), cb_c = isCorr(rb);
+  if ((ca_c || cb_c) && !hall) return;           // a hallway is a solid block with a slot cut through it, it needs no walls of its own
+  bool perim = zb && hall;                      // every border of a hall is a full-height wall with openings
+  if (r < 0.26 && !perim) return;
+  if (hall && !perim && hf(id, 79u) < 0.45) return;      // inside a hall, fewer dividing walls than in an office
+  if (hall && !perim) {                                   // ...and none may run into a hallway mouth on the hall's border
+    int zp = li >> 1, za = si >> 1; bool lo = (si & 1) == 0;
+    ivec2 nz = (o == 0) ? ivec2(zp, lo ? za - 1 : za + 1) : ivec2(lo ? za - 1 : za + 1, zp);
+    ivec2 zl = (o == 0) ? ivec2(zp, lo ? za - 1 : za)     : ivec2(lo ? za - 1 : za, zp);
+    if (isCorr(hf(nz, 100u)) && armOpen(zl, 1 - o)) return;
+  }
+  float s = hf(id, 21u + uo), l = hf(id, 31u + uo);
+  float u0, u1, uc = -1.0, w = 0.0, so = 2.2, m = 1.0, wt = WT;
+  float cy = 1.9, hop = 2.5; bool rect = false;
+  if (perim) {
+    float pr = hf(id, 110u + uo);               // mostly solid: ~17% narrow doors, ~8% wide openings
+    bool wide = pr >= 0.92;
+    u0 = 0.0; u1 = C;
+    if (pr >= 0.75) {
+      w = wide ? 1.5 + 0.7 * hf(id, 112u + uo) : 0.55 + 0.35 * hf(id, 51u + uo);
+      uc = clamp((0.3 + 0.4 * hf(id, 41u + uo)) * C, w + 1.4, C - w - 1.4);
+      float kk = hf(id, 113u + uo);
+      // an opening into a low office has to stay under that ceiling, so it never looks cut off: round arch for narrow doors, square for wide ones
+      if (hlow < 3.0) { if (wide || kk < 0.25) rect = true; else cy = 2.5 - w; }
+      else if (kk < (wide ? 0.4 : 0.25)) { rect = true; hop = 3.2; }
+    }
+  }
+  if (perim && (ca_c || cb_c)) {                 // a hall wall facing a hallway: solid, except exactly where the hallway mouth is
+    ivec2 cz = zoneOf(ca_c ? ca : cb);
+    uc = -1.0; rect = false;
+    if (armOpen(zoneOf(ca), o)) {
+      float zc = float((o == 0 ? cz.y : cz.x) * 2 + 1);
+      uc = (zc - float(si)) * C; w = CHW; rect = true; hop = OFFH;   // as tall as the hallway ceiling, so no lip is left above the opening
+    }
+  }
+  if (perim) { m = (o == 0) ? 7.0 : 8.0; }       // 7/8: hall perimeter wall (faces follow their zone; jambs and lintels are plaster)
+  else if (r < 0.46) { u0 = s * 0.4 * C; u1 = min(u0 + (0.3 + 0.4 * l) * C, C); }
+  else if (r < 0.68) { u0 = s * 0.2 * C; u1 = C * (1.0 - l * 0.2);
+                       uc = (0.35 + 0.3 * hf(id, 41u + uo)) * C;
+                       w = hall ? 0.55 + 0.35 * hf(id, 51u + uo) : 1.0 + 0.9 * hf(id, 51u + uo); }
+  else if (r < 0.84) { u0 = s * 0.25 * C; u1 = C * (1.0 - l * 0.25);
+                       if (hall) { h = 0.42; m = 5.0; wt = 0.26; } else { h = HWH; m = 2.0; } }
+  else               { u0 = 0.0; u1 = C; }
+  ivec2 org = (o == 0) ? uOrgC : uOrgC.yx;
+  vec2 pl = (o == 0) ? p.xz : p.zx;
+  float lc = float(li - org.x) * C;
+  float sb = float(si - org.y) * C;
+  vec2 q = abs(vec2(pl.x - lc, pl.y - (sb + 0.5 * (u0 + u1)))) - vec2(wt, 0.5 * (u1 - u0));
+  float dxz = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+  vec2 w2 = vec2(dxz, p.y - h);
+  float d = length(max(w2, 0.0)) + min(max(w2.x, w2.y), 0.0);
+  if (uc >= 0.0) {
+    float uu = abs(pl.y - sb - uc);
+    // halls get tall arched openings, offices get plain wide ones
+    float dop = rect ? min(w - uu, hop - p.y)
+              : hall ? ((p.y < cy) ? (w - uu) : (w - length(vec2(uu, p.y - cy)))) : min(w - uu, so - p.y);
+    d = max(d, dop);
+  }
+  if (d < best) { best = d; mat = m; }
+}
+// a hallway zone is a solid 16 m block with a junction cut into its middle and an arm out to each side whose shared border is open
+void corrD(vec3 p, ivec2 zn, inout float best, inout float mat){
+  if (!isCorr(hf(zn, 100u))) return;
+  vec2 q = p.xz - vec2(zn * 2 + 1 - uOrgC) * C;
+  float d = sdb(q, vec2(8.0));
+  float cut = sdb(q, vec2(CHW));
+  if (armOpen(zn, 0))                cut = min(cut, sdb(q - vec2(10.0, 0.0), vec2(10.0, CHW)));
+  if (armOpen(zn - ivec2(1, 0), 0))  cut = min(cut, sdb(q + vec2(10.0, 0.0), vec2(10.0, CHW)));
+  if (armOpen(zn, 1))                cut = min(cut, sdb(q - vec2(0.0, 10.0), vec2(CHW, 10.0)));
+  if (armOpen(zn - ivec2(0, 1), 1))  cut = min(cut, sdb(q + vec2(0.0, 10.0), vec2(CHW, 10.0)));
+  d = max(d, -cut);
+  if (d < best) { best = d; mat = 6.0; }
+}
+bool nearCorr(ivec2 v){
+  return isCorr(zoneR(v + ivec2(-1, -1))) || isCorr(zoneR(v + ivec2(0, -1))) || isCorr(zoneR(v + ivec2(-1, 0))) || isCorr(zoneR(v));
+}
+void pillarD(vec3 p, ivec2 v, inout float best, inout float mat){
+  vec2 he, c = vec2(v - uOrgC) * C; float rr = 0.0;
+  if ((v.x & 1) == 1 && (v.y & 1) == 1 && zoneR(v - ivec2(1)) >= HALLR) {
+    // the middle of a hall: sometimes a big freestanding column, like the reference
+    if (hf(v, 64u) > 0.6) return;
+    he = vec2(0.42 + 0.2 * hf(v, 62u), 0.42 + 0.2 * hf(v, 63u)); rr = 0.07;
+  } else {
+    if (hf(v, 61u) > 0.28 || nearCorr(v)) return;      // pillars never block a hallway mouth
+    he = vec2(0.35 + 0.75 * hf(v, 62u), 0.35 + 0.75 * hf(v, 63u));
+  }
+  vec2 q = abs(p.xz - c) - he + rr;
+  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rr;
+  if (d < best) { best = d; mat = 3.0; }
+}
+float scene(vec3 p, out float mat){
+  float best = 1e5; mat = 0.0;
+  float fx = p.x / C, fz = p.z / C;
+  int ix = int(floor(fx)), iz = int(floor(fz));
+  int sx = (fx - float(ix) < 0.5) ? -1 : 1;
+  int sz = (fz - float(iz) < 0.5) ? -1 : 1;
+  int gx = ix + uOrgC.x, gz = iz + uOrgC.y;
+  for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+    edgeD(p, 0, gx + a, gz + b * sz, best, mat);
+    edgeD(p, 1, gz + a, gx + b * sx, best, mat);
+  }
+  pillarD(p, ivec2(gx,     gz    ), best, mat);
+  pillarD(p, ivec2(gx + 1, gz    ), best, mat);
+  pillarD(p, ivec2(gx,     gz + 1), best, mat);
+  pillarD(p, ivec2(gx + 1, gz + 1), best, mat);
+  ivec2 zn = ivec2(floor(vec2(ivec2(ix, iz) + uOrgC) * 0.5));
+  vec2 zl = p.xz - vec2(zn * 2 - uOrgC) * C;
+  ivec2 zs = ivec2(zl.x < 8.0 ? -1 : 1, zl.y < 8.0 ? -1 : 1);
+  corrD(p, zn, best, mat);
+  vec2 bz = vec2(zs.x < 0 ? zl.x : 16.0 - zl.x, zs.y < 0 ? zl.y : 16.0 - zl.y);   // distance to the border on each side
+  if (bz.x < best) corrD(p, zn + ivec2(zs.x, 0), best, mat);
+  if (bz.y < best) corrD(p, zn + ivec2(0, zs.y), best, mat);
+  if (length(bz) < best) corrD(p, zn + zs, best, mat);
+  return best;
+}
+// the ceiling is solid above each cell's own height, so a tall hall next to an office leaves a real step
+const ivec2 NB[5] = ivec2[5](ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+float ceilD(vec3 p, ivec2 cell){
+  float best = 1e5;
+  vec2 cl = p.xz - vec2(cell) * C;                    // position inside the cell
+  for (int k = 0; k < 5; k++) {
+    // a neighbouring ceiling can only matter if it is closer than what we already have
+    if (k > 0) {
+      float bd = (k == 1) ? C - cl.x : (k == 2) ? cl.x : (k == 3) ? C - cl.y : cl.y;
+      if (bd >= best) continue;
+    }
+    ivec2 c = cell + NB[k];
+    float Hh = zoneH(c + uOrgC);
+    vec2 q = abs(p.xz - (vec2(c) + 0.5) * C) - 0.5 * C;
+    float dxz = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    vec2 w2 = vec2(dxz, Hh - p.y);
+    best = min(best, length(max(w2, 0.0)) + min(max(w2.x, w2.y), 0.0));
+  }
+  return best;
+}
+float sceneAll(vec3 p, out float mat){
+  float d = scene(p, mat);
+  float dc = ceilD(p, ivec2(floor(p.xz / C)));
+  if (dc < d) { mat = 4.0; return dc; }
+  return d;
+}
+vec3 calcN(vec3 p){
+  vec2 e = vec2(1.0, -1.0) * 0.0025; float m;
+  return normalize(e.xyy * sceneAll(p + e.xyy, m) + e.yyx * sceneAll(p + e.yyx, m) +
+                   e.yxy * sceneAll(p + e.yxy, m) + e.xxx * sceneAll(p + e.xxx, m));
+}
+
+// set per pixel for the underside of an opening in a tall wall (0 elsewhere)
+float gSoffit = 0.0, gSoffitVis = 0.0;
+
+// ---------- lights ----------
+// x, height, z, brightness. Offices have fluorescent strips; halls have round downlights on a regular grid.
+vec4 fixture(ivec2 id){
+  vec2 xz = vec2(float(id.x - uOrgL.x) * LX + LOX, float(id.y - uOrgL.y) * LZ + LOZ);
+  float r = zoneR(ivec2(floor(xz / C)) + uOrgC);
+  float on;
+  if (isCorr(r)) {
+    on = 0.0;                                               // hallways have their own light lattice, see fixtureC
+  } else if (r >= HALLR) {
+    on = 1.0;                                               // downlights sit on the plain grid, all lit
+  } else {
+    float zone = hf(ivec2(floor(vec2(id) / 4.0)), 72u);
+    float pOn = mix(0.05, 0.88, smoothstep(0.2, 0.7, zone));
+    on = step(hf(id, 71u), pOn);
+    if (hf(id, 73u) < 0.03) {                               // few fixtures can flicker at all
+      float ph = uTime / 7.0 + hf(id, 75u) * 7.0;           // each on its own clock
+      if (fract(ph) < 0.07 && hf(id + ivec2(int(floor(ph))), 76u) < 0.5) {   // a ~0.5 s burst, about every 15 s
+        float k = hf(id + ivec2(int(floor(uTime * 10.0))), 74u);
+        on *= (k < 0.45) ? 0.25 : 1.0;
+      }
+    }
+  }
+  return vec4(xz.x, heightR(r) - 0.05, xz.y, on);
+}
+
+// hallway downlights sit on one square lattice (3.2 m) that passes through every junction centre, so lights of crossing hallways always line up
+const float CS = 3.2;
+vec4 fixtureC(ivec2 id){
+  ivec2 ok = (uOrgC / 2) * 5;
+  vec2 xz = vec2(id - ok) * CS + 8.0;
+  ivec2 zn = zoneOf(ivec2(floor(xz / C)) + uOrgC);
+  float on = 0.0;
+  if (isCorr(hf(zn, 100u))) {
+    vec2 d = xz - vec2(zn * 2 + 1 - uOrgC) * C;
+    bool ex = abs(d.y) < 0.2, nz = abs(d.x) < 0.2;       // on an east-west or north-south centreline
+    if (ex && nz) on = 1.0;
+    else if (ex && (d.x > 0.0 ? armOpen(zn, 0) : armOpen(zn - ivec2(1, 0), 0))) on = 1.0;
+    else if (nz && (d.y > 0.0 ? armOpen(zn, 1) : armOpen(zn - ivec2(0, 1), 1))) on = 1.0;
+  }
+  return vec4(xz.x, OFFH - 0.05, xz.y, on);
+}
+ivec2 latticeAt(vec2 q){ return ivec2(floor((q - 8.0) / CS + 0.5)) + (uOrgC / 2) * 5; }
+
+float ambOcc(vec3 p, vec3 n, float Hz){
+  float occ = 0.0, sca = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float h = 0.06 + 0.28 * float(i) * float(i) * 0.5 + 0.1 * float(i);
+    float m; float d = scene(p + n * h, m);
+    // the ceiling only occludes surfaces that can see it; counting it for floors made the carpet jump at every ceiling-height border
+    float dCeil = (n.y > 0.5) ? 1e5 : Hz - (p.y + n.y * h);
+    d = min(d, min(p.y + n.y * h, dCeil));
+    occ += (h - d) * sca; sca *= 0.62;
+  }
+  return clamp(1.0 - 0.55 * occ, 0.0, 1.0);
+}
+
+// 0 in offices, 1 in halls, blended smoothly between the centres of neighbouring wall cells so lighting never jumps at a zone border
+float hallness(vec3 p){
+  vec2 q = p.xz / C - 0.5;
+  ivec2 i0 = ivec2(floor(q)) + uOrgC;
+  vec2 f = fract(q); f = f * f * (3.0 - 2.0 * f);
+  float a = step(HALLR, zoneR(i0)),              b = step(HALLR, zoneR(i0 + ivec2(1, 0)));
+  float c = step(HALLR, zoneR(i0 + ivec2(0, 1))), d = step(HALLR, zoneR(i0 + ivec2(1, 1)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float corrness(vec3 p){
+  vec2 q = p.xz / C - 0.5;
+  ivec2 i0 = ivec2(floor(q)) + uOrgC;
+  vec2 f = fract(q); f = f * f * (3.0 - 2.0 * f);
+  float a = float(isCorr(zoneR(i0))),              b = float(isCorr(zoneR(i0 + ivec2(1, 0))));
+  float c = float(isCorr(zoneR(i0 + ivec2(0, 1)))), d = float(isCorr(zoneR(i0 + ivec2(1, 1))));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec3 bounce){
+  float wgt = 1.0 - smoothstep(1.0, 3.6, length(p.xz - fx.xz));
+  if (wgt <= 0.0 || fx.w <= 0.0) return;
+  float gain = isCorr(zoneR(ivec2(floor(fx.xz / C)) + uOrgC)) ? 0.8 : 1.0;   // hallways are dimmer
+  if (fx.y > 3.0) { wgt = max(wgt - 0.03, 0.0) / 0.97; if (wgt <= 0.0) return; }
+  float on = fx.w * wgt * gain;
+  vec3 L = fx.xyz;
+  vec3 dv = L - p; float d2 = dot(dv, dv), dl = sqrt(d2); vec3 l = dv / dl;
+  // Soft shadow towards the fixture. Office ceilings skip it: they only catch bounce light.
+  // Tall rooms test every surface, ceilings included, so a lamp never lights the far side of a wall.
+  bool tall = L.y > 3.0;
+  float res = 1.0, t = 0.08 + (tall ? 0.04 : 0.14) * hf(ivec2(gl_FragCoord.xy), 7u); vec3 so = p + n * (tall ? (isCeil ? 0.3 : 0.1) : 0.04); float m;
+  if (tall) { dv = L - vec3(0.0, 0.25, 0.0) - so; dl = length(dv); }
+  vec3 sl = tall ? dv / dl : l;
+  int nsh = gSoffit > 0.99 ? 0 : tall ? 56 : (!isCeil && wgt > 0.05) ? 11 : 0;   // very faint office lights skip it too, faded in smoothly below
+  for (int k = 0; k < nsh; k++) {
+    float h = scene(so + sl * t, m);
+    res = min(res, (tall ? 7.0 : 1.3) * h / t);
+    if (tall && 7.0 * (h - (dl - t)) > dl) break;
+    t += clamp(h, tall ? 0.035 : 0.1, tall ? 0.26 : 0.55);
+    if (t > dl - 0.15 || res < 0.002) break;
+  }
+  float vis = clamp(res, 0.0, 1.0); vis = vis * vis * (3.0 - 2.0 * vis);
+  if (!tall) vis = mix(1.0, vis, smoothstep(0.05, 0.3, wgt));
+  if (tall) vis = mix(vis, gSoffitVis, gSoffit); else vis = mix(vis, 1.0, gSoffit);
+  float ndl = isCeil ? 0.0 : clamp((dot(n, l) + 0.6) / 1.6, 0.0, 1.0);
+  ndl *= ndl * (1.0 - gSoffit);
+  float cosL = clamp(l.y, 0.0, 1.0);
+  // distances are measured in room heights, so a tall hall is lit as evenly as a low office
+  float hN = 7.5 / (L.y * L.y);
+  // tall rooms: soft pools from each downlight over bounce light that depends on which way the surface faces
+  direct += on * ndl * cosL * vis / (d2 * hN + (tall ? 2.0 : 0.8)) * (tall ? 0.42 : 1.0);
+  float facing = (tall && !isCeil) ? 0.45 + 0.55 * clamp(0.5 + 0.7 * dot(n, l), 0.0, 1.0) : 1.0;
+  bounce += on * mix(tall ? 0.0 : 0.22, 1.0, vis) * mix(facing, 1.0, gSoffit) / (1.0 + (tall ? 0.16 : 0.22) * d2 * hN) * (tall ? 1.7 : 1.0);
+}
+
+vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
+  float hw = hallness(p), cn = corrness(p);
+  vec3 direct = vec3(0.0), bounce = vec3(0.0);
+  if (cn < 0.999) {                                    // 3x3 grid fixtures around the nearest one; each fades to zero before it can leave the set
+    ivec2 l0 = ivec2(floor((p.x - LOX) / LX + 0.5), floor((p.z - LOZ) / LZ + 0.5)) + uOrgL;
+    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) addLight(fixture(l0 + ivec2(a, b)), p, n, isCeil, direct, bounce);
+  }
+  if (cn > 0.0) {                                      // hallway lattice
+    ivec2 k0 = latticeAt(p.xz);
+    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) addLight(fixtureC(k0 + ivec2(a, b)), p, n, isCeil, direct, bounce);
+  }
+  vec3 lc = vec3(1.0, 0.95, 0.80);
+  vec3 amb = vec3(0.165, 0.150, 0.088);
+  float aoE = ao + (1.0 - ao) * 0.65 * hw;
+  vec3 lit = lc * (direct * 4.4 + bounce * 0.50 * aoE) + amb * aoE * mix(1.0, 1.5, hw);
+  lit *= mix(vec3(1.0), vec3(0.72, 0.70, 0.62), cn);
+  return lit * mix(vec3(1.0), vec3(0.60, 0.583, 0.517), hw);      // halls are lit more softly and dimly than the offices
+}
+
+// ---------- materials ----------
+vec3 wood(vec2 q, ivec2 off){
+  float g = vn(vec2(q.x * 16.0, q.y * 1.5), off, 91u);
+  return mix(vec3(0.34, 0.17, 0.06), vec3(0.50, 0.28, 0.10), g);
+}
+vec3 wallMat(vec3 p, vec3 n, float mat, float fw, float Hz){
+  bool alongX = abs(n.x) > abs(n.z);
+  float u = alongX ? p.z : p.x;
+  int offU = alongX ? uOrgC.y : uOrgC.x;
+  if (mat == 6.0) {                     // hallway: plain plaster with a dark skirting
+    float tone = 0.90 + 0.16 * vn(vec2(u * 0.25, p.y * 0.2), ivec2(offU * 2, 0), 92u);
+    vec3 pc = vec3(0.72, 0.68, 0.45) * tone;
+    return mix(pc, pc * 0.62, smoothstep(0.105 + fw, 0.095 - fw, p.y));
+  }
+  if (Hz > 3.0) {                       // hall: smooth cream plaster, no pattern
+    float tone = 0.90 + 0.16 * vn(vec2(u * 0.25, p.y * 0.2), ivec2(offU * 2, 0), 92u);
+    if (mat == 5.0 && n.y > 0.5) return vec3(0.64, 0.57, 0.38) * tone;   // ledge top
+    vec3 pc = vec3(0.72, 0.68, 0.45) * tone;
+    return mat == 5.0 ? pc * 0.92 : mix(pc, pc * 0.62, smoothstep(0.105 + fw, 0.095 - fw, p.y));
+  }
+  ivec2 off = ivec2(offU * 5, 0);
+  if (mat == 2.0 && n.y > 0.5) return wood(vec2(u, p.y), ivec2(offU * 128, 0));
+  const float P = 0.12;
+  float rib = 0.5 + 0.5 * cos(6.28318 * u / P);
+  float amp = 0.055 * (1.0 - smoothstep(0.35, 0.9, fw / P));
+  float tone = 1.0 + amp * (rib - 0.5) * 2.0;
+  tone *= 0.90 + 0.18 * vn(vec2(u * 0.625, p.y * 0.5), off, 92u);
+  float seam = abs(fract(u / 1.2 + 0.5) - 0.5) * 1.2;
+  tone *= 1.0 - 0.06 * (1.0 - smoothstep(0.0, 0.012 + fw, seam));
+  vec3 col = vec3(0.80, 0.70, 0.36) * tone;
+  // baseboard
+  float bb = smoothstep(0.115 + fw, 0.105 - fw, p.y);
+  col = mix(col, vec3(0.62, 0.47, 0.18), bb);
+  // chair rail on some walls
+  ivec2 cell = ivec2(floor(vec2(p.x, p.z) / 2.0)) + uOrgC * 4;
+  if (mat != 2.0 && hf(cell, 93u) < 0.12) {
+    float rail = 1.0 - smoothstep(0.014, 0.014 + fw + 0.006, abs(p.y - 0.95));
+    col = mix(col, vec3(0.42, 0.22, 0.08), rail);
+  }
+  // wood trim under the half wall cap
+  if (mat == 2.0) {
+    float tr = smoothstep(HWH - 0.075 - fw, HWH - 0.065 + fw, p.y);
+    col = mix(col, vec3(0.45, 0.25, 0.09), tr);
+  }
+  return col;
+}
+vec3 floorMat(vec3 p, float fw){
+  ivec2 off = uOrgC * 480;
+  float g1 = vn(p.xz * 60.0, off, 94u);
+  float g2 = vn(p.xz * 12.0, uOrgC * 96, 95u);
+  float bl = vn(p.xz * 0.5, uOrgC * 4, 96u);
+  float fine = 1.0 - smoothstep(0.012, 0.04, fw);
+  float t = 0.90 + 0.11 * g1 * fine + 0.05 * g1 * (1.0 - fine) + 0.07 * g2 + 0.18 * (bl - 0.5);
+  return vec3(0.50, 0.505, 0.33) * t;
+}
+vec3 ceilMat(vec3 p, float fw, float Hp, out float emis, out float halo){
+  emis = 0.0; halo = 0.0;
+  ivec2 li = ivec2(floor((p.x - LOX) / LX + 0.5), floor((p.z - LOZ) / LZ + 0.5)) + uOrgL;
+  ivec2 zc = zoneOf(ivec2(floor(p.xz / C)) + uOrgC);
+  bool corr = isCorr(hf(zc, 100u));
+  vec4 fx;
+  if (corr) fx = fixtureC(latticeAt(p.xz)); else fx = fixture(li);
+  bool same = abs(fx.y + 0.05 - Hp) < 0.01;      // only draw fixtures that belong to this ceiling
+  float fine = 1.0 - smoothstep(0.012, 0.04, fw);
+  vec3 col;
+  if (Hp > 3.0 || corr) {                         // hall or hallway: smooth plaster with round recessed downlights
+    float b = vn(p.xz * 0.5, uOrgC * 4, 99u);
+    float sp = vn(p.xz * 24.0, uOrgC * 192, 97u);
+    col = vec3(0.72, 0.68, 0.45) * (0.90 + 0.16 * b) * (0.99 + 0.02 * sp * fine);
+    float d = length(p.xz - fx.xz) - 0.17;
+    float inside = 1.0 - smoothstep(-fw - 0.004, 0.0, d);
+    float rim = 1.0 - smoothstep(0.035, 0.035 + fw + 0.004, d);
+    if (same) {
+      col = mix(col, vec3(0.45, 0.42, 0.32), rim);
+      col = mix(col, mix(vec3(0.40), vec3(1.0, 0.97, 0.86), fx.w), inside);
+      emis = inside * fx.w;
+      halo = exp(-max(d, 0.0) * 7.0) * fx.w;
+    }
+    return col;
+  }
+  vec2 g = p.xz / TILE;
+  ivec2 cell = ivec2(floor(g)) + uOrgT;
+  vec2 f = fract(g);
+  vec2 e = min(f, 1.0 - f) * TILE;
+  float line = 1.0 - smoothstep(0.011 - fw, 0.011 + fw + 0.003, min(e.x, e.y));
+  float shade = smoothstep(0.0, 0.05, min(e.x, e.y));
+  float sp = vn(p.xz * 40.0, uOrgC * 320, 97u);
+  vec3 tile = vec3(0.70, 0.65, 0.46) * (0.93 + 0.05 * (hf(cell, 98u) - 0.5) * 2.0);
+  tile *= 0.94 + 0.09 * sp * fine + 0.03 * (1.0 - fine);
+  tile *= mix(0.88, 1.0, shade);
+  col = mix(tile, vec3(0.86, 0.83, 0.68), line);
+  if (same) {
+    vec2 d = abs(p.xz - fx.xz) - vec2(0.8, 0.2);
+    float dd = max(d.x, d.y);
+    float inside = 1.0 - smoothstep(-fw - 0.004, 0.0, dd);
+    float frame = 1.0 - smoothstep(0.03, 0.03 + fw + 0.004, dd);
+    col = mix(col, vec3(0.55, 0.55, 0.50), frame);
+    col = mix(col, mix(vec3(0.45, 0.45, 0.40), vec3(1.0, 0.97, 0.86), fx.w), inside);
+    emis = inside * fx.w;
+  }
+  return col;
+}
+
+// ---------- shading of one ray ----------
+vec3 render(vec3 ro, vec3 rd, float pixAng){
+  float tF = (rd.y < -1e-4) ? -ro.y / rd.y : 1e5;
+  float tMax = min(tF, 90.0);
+  float t = 0.05, mat = 0.0; bool hit = false;
+  for (int i = 0; i < 140; i++) {
+    vec3 p = ro + rd * t;
+    float m; float dW = scene(p, m);
+    ivec2 cell = ivec2(floor(p.xz / C));
+    float dC = ceilD(p, cell);
+    float d = min(dW, dC);
+    if (d < 0.0012 + 0.0006 * t) { hit = true; mat = (dC < dW) ? 4.0 : m; break; }
+    float stp = d * 0.88;
+    if (rd.y > 1e-3) {
+      // shallow rays towards the ceiling would crawl: jump to the ceiling plane or the cell edge, whichever is first
+      float tc = (zoneH(cell + uOrgC) - p.y) / rd.y;
+      float tx = rd.x > 1e-4 ? (float(cell.x + 1) * C - p.x) / rd.x : (rd.x < -1e-4 ? (float(cell.x) * C - p.x) / rd.x : 1e5);
+      float tz = rd.z > 1e-4 ? (float(cell.y + 1) * C - p.z) / rd.z : (rd.z < -1e-4 ? (float(cell.y) * C - p.z) / rd.z : 1e5);
+      stp = min(dW * 0.88, max(stp, min(tc, min(tx, tz) + 0.01)));
+    }
+    t += stp;
+    if (t >= tMax) break;
+  }
+  vec3 fogc = vec3(0.30, 0.26, 0.11);
+  if (!hit && (tF > 89.0 || t < tMax - 0.01)) return fogc;
+  vec3 p, n; vec3 alb; bool ceilHit = false; float emis = 0.0, halo = 0.0, Hz;
+  if (hit) {
+    p = ro + rd * t; n = calcN(p);
+    float fw = t * pixAng / max(abs(dot(n, rd)), 0.15);
+    Hz = zoneH(ivec2(floor((p.xz + n.xz * 0.15) / C)) + uOrgC);
+    if (mat == 4.0 && n.y < -0.5) { ceilHit = true; alb = ceilMat(p, fw, Hz, emis, halo); }
+    else {
+      float Hs = Hz;                                  // which wall style this surface wears
+      if ((mat == 7.0 && abs(n.x) < 0.7) || (mat == 8.0 && abs(n.z) < 0.7)) Hs = 5.0;   // reveals and lintels of a hall wall opening
+      if (mat == 3.0) {                               // a pillar straddling a zone border is one colour all round
+        ivec2 vv = ivec2(floor(p.xz / C + 0.5)) + uOrgC;
+        Hs = max(max(zoneH(vv), zoneH(vv - ivec2(1, 0))), max(zoneH(vv - ivec2(0, 1)), zoneH(vv - ivec2(1, 1))));
+      }
+      alb = wallMat(p, n, mat, fw, Hs);
+    }
+  } else {
+    t = tF; p = ro + rd * t; n = vec3(0, 1, 0);
+    float fw = t * pixAng / max(abs(rd.y), 0.1);
+    Hz = zoneH(ivec2(floor(p.xz / C)) + uOrgC);
+    alb = floorMat(p, fw);
+  }
+  if (hit) {
+    bool opening = (p.y < 2.7 || (Hz > 3.0 && p.y < 3.5)) && (mat == 1.0 || mat == 7.0 || mat == 8.0);
+    bool arch = opening && n.y < -0.02;
+    if (!arch) {
+      vec3 an = abs(n);
+      n = (an.y >= an.x && an.y >= an.z) ? vec3(0.0, sign(n.y), 0.0) : (an.x >= an.z) ? vec3(sign(n.x), 0.0, 0.0) : vec3(0.0, 0.0, sign(n.z));
+    }
+  }
+  gSoffit = 0.0;
+  if (hit && n.y < -0.02 && p.y < 3.5) {
+    gSoffit = smoothstep(0.0, 1.0, -n.y);
+    gSoffitVis = 0.0;
+    if (mat == 1.0 || mat == 7.0 || mat == 8.0) {
+      // a hallway mouth has to match the hallway ceiling exactly; other openings keep a little fill
+      vec2 side = mat == 7.0 ? vec2(0.5, 0.0) : vec2(0.0, 0.5);
+      bool mouth = mat != 1.0 && (isCorr(zoneR(ivec2(floor((p.xz + side) / C)) + uOrgC)) || isCorr(zoneR(ivec2(floor((p.xz - side) / C)) + uOrgC)));
+      if (mouth) ceilHit = true; else gSoffitVis = 0.3;
+    }
+  }
+  float ao = ambOcc(p, n, Hz);
+  vec3 lit = lighting(p, n, ao, ceilHit, Hz);
+  if (ceilHit && p.y > 3.5) lit *= 0.86;
+  vec3 col = alb * lit;
+  if (emis > 0.0) col = mix(col, vec3(1.0, 0.97, 0.86) * 5.5, emis);
+  col += vec3(1.0, 0.95, 0.80) * halo * 0.35;
+  float fog = 1.0 - exp(-t * 0.016);
+  col = mix(col, fogc * 0.7, fog);
+  return col;
+}
+
+vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  if (uDebug == 1) {
+    vec3 p = vec3(uPos.x + uv.x * 60.0, 0.3, uPos.z + uv.y * 60.0);
+    float m; float d = scene(p, m);
+    fragColor = vec4(vec3(d < 0.0 ? 0.0 : 1.0), 1.0); return;
+  }
+  float cy = cos(uAng.x), sy = sin(uAng.x), cp = cos(uAng.y), sp = sin(uAng.y);
+  vec3 fwd = vec3(sy * cp, sp, cy * cp);
+  vec3 right = normalize(cross(vec3(0, 1, 0), fwd));
+  vec3 up = cross(fwd, right);
+  const float F = 0.95;
+  vec3 rd = normalize(uv.x * right + uv.y * up + F * fwd);
+  vec3 col = render(uPos, rd, 1.0 / (uRes.y * F));
+  col = aces(col * 1.05);
+  col = pow(col, vec3(1.0 / 2.2));
+  float vg = 1.0 - 0.55 * dot(uv * vec2(0.8, 1.0), uv * vec2(0.8, 1.0));
+  col *= clamp(vg, 0.0, 1.0);
+  col += (hf(ivec2(gl_FragCoord.xy), uint(uTime * 30.0) & 255u) - 0.5) / 120.0;
+  fragColor = vec4(col, 1.0);
+}
+</script>
+
+<script id="post" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+uniform sampler2D uTex;   // scene, low resolution (the "tape")
+uniform sampler2D uOsd;   // camcorder text baked into the tape
+uniform vec2  uRes;       // canvas (the "screen")
+uniform vec2  uTexRes;
+uniform float uTime;
+uniform float uVhs;
+uniform float uCrt;
+out vec4 fragColor;
+
+float h12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float h13(vec3 p3){ p3 = fract(p3 * 0.1031); p3 += dot(p3, p3.zyx + 31.32); return fract((p3.x + p3.y) * p3.z); }
+vec3 toYIQ(vec3 c){ return vec3(dot(c, vec3(0.299, 0.587, 0.114)), dot(c, vec3(0.596, -0.274, -0.322)), dot(c, vec3(0.211, -0.523, 0.312))); }
+vec3 toRGB(vec3 c){ return vec3(c.x + 0.956 * c.y + 0.621 * c.z, c.x - 0.272 * c.y - 0.647 * c.z, c.x - 1.106 * c.y + 1.703 * c.z); }
+vec3 samp(vec2 p){ return texture(uTex, p).rgb; }
+
+void main(){
+  vec2 uv = gl_FragCoord.xy / uRes;
+  bool vhs = uVhs > 0.5, crt = uCrt > 0.5;
+  if (!vhs && !crt) { fragColor = vec4(texture(uTex, uv).rgb, 1.0); return; }
+
+  // ---- CRT glass: barrel curvature, rounded corners
+  vec2 w = uv; float rd = -1.0, mask = 1.0;
+  if (crt) {
+    vec2 c = (uv * 2.0 - 1.0) * 1.02;
+    c *= vec2(1.0 + c.y * c.y * 0.030, 1.0 + c.x * c.x * 0.040);
+    w = c * 0.5 + 0.5;
+    vec2 qq = abs(w - 0.5) - 0.465;
+    rd = length(max(qq, 0.0)) - 0.035;
+    mask = 1.0 - smoothstep(-0.002, 0.004, rd);
+  }
+
+  // ---- one scan line per source row
+  float texH = uTexRes.y;
+  float row = floor(w.y * texH);
+  float fy = fract(w.y * texH);
+  float sy = crt ? (row + 0.5) / texH : w.y;
+  float px = 1.0 / uTexRes.x;
+  float tf = floor(uTime * 25.0);
+  vec2 suv = vec2(w.x, sy);
+  vec3 c0 = samp(suv);
+  vec3 col = c0;
+
+  if (vhs) {
+    // tape time-base errors are jagged and irregular, never smooth waves
+    float rnd = h12(vec2(row, tf));
+    float jit = (rnd - 0.5) * 0.6 * px + (h12(vec2(floor(row * 0.25), tf)) - 0.5) * 0.5 * px;   // partly shared by neighbouring lines
+    float drift = sin(uTime * 0.7) * 0.6 * px;
+    // head-switching skew: the last lines of the frame drag sideways, more the lower they are
+    float hs = smoothstep(0.045, 0.0, w.y);
+    float botShift = -hs * hs * 26.0 * px + hs * (rnd - 0.5) * 3.0 * px;
+    // flagging: a slight bend at the very top
+    float tp = smoothstep(0.965, 1.0, w.y);
+    float topShift = tp * tp * 5.0 * px;
+    // tracking glitch: now and then a band rolls up the picture and tears its lines at random
+    float ph = fract(uTime / 12.0);
+    float act = step(ph, 0.14);
+    float bandY = 0.08 + ph / 0.14 * 0.6;
+    float band = act * (1.0 - smoothstep(0.012, 0.03, abs(w.y - bandY)));
+    float bandShift = band * (h12(vec2(row, tf + 5.0)) - 0.35) * 18.0 * px;
+    suv = vec2(w.x + jit + drift + botShift + topShift + bandShift, sy);
+
+    c0 = samp(suv);
+    vec3 cl = samp(suv - vec2(px, 0.0));
+    vec3 cr = samp(suv + vec2(px, 0.0));
+    float Y = dot(c0 * 0.5 + (cl + cr) * 0.25, vec3(0.299, 0.587, 0.114));
+    vec2 iq = vec2(0.0);
+    for (int i = 0; i < 9; i++) iq += toYIQ(samp(suv + vec2((float(i) - 6.0) * px * 1.6, 0.0))).yz;
+    iq = iq / 9.0 * 0.84;
+    col = toRGB(vec3(Y, iq));
+    col += (c0 - 0.5 * (cl + cr)) * 0.5;
+    col += max(samp(suv - vec2(px * 7.0, 0.0)) - 0.72, 0.0) * 0.28;
+    col = (col - 0.5) * 1.06 + 0.52;
+    col = max(col, 0.0);
+    col *= 1.0 - 0.05 * mod(row + tf, 2.0);
+    col *= 1.0 - 0.05 * (0.5 + 0.5 * sin(w.y * 6.0 - uTime * 0.9));
+    // camcorder text rides on the luma channel: it wobbles and gets scanned, but keeps its own colour
+    vec4 os = 0.5 * texture(uOsd, suv) + 0.25 * (texture(uOsd, suv - vec2(px, 0.0)) + texture(uOsd, suv + vec2(px, 0.0)));
+    col = mix(col, os.rgb / max(os.a, 0.001), clamp(os.a * 1.15, 0.0, 1.0));
+    col += (h13(vec3(floor(gl_FragCoord.x * 0.5), gl_FragCoord.y, mod(tf, 61.0))) - 0.5) * 0.03;
+    float dt = floor(uTime * 12.0);
+    if (h12(vec2(row, dt + 11.0)) > 0.9997) {
+      float xx = h12(vec2(row, dt + 7.0)), len = 0.02 + 0.08 * h12(vec2(row, 3.0));
+      col = mix(col, vec3(0.92), step(xx, w.x) * step(w.x, xx + len) * 0.7);
+    }
+    // noise strip at the head-switch point and snow inside the tracking band
+    float hn = h13(vec3(gl_FragCoord.x * 0.5, row, mod(tf, 61.0)));
+    col = mix(col, vec3(hn * 0.8 + 0.1), smoothstep(0.012, 0.0, w.y) * 0.85);
+    col = mix(col, col * 0.7 + vec3(hn * 0.5), band * 0.55);
+  }
+
+  if (crt) {
+    // convergence error, glow, scanline beam, phosphor mask, glass
+    col.r += (texture(uTex, suv + vec2(px * 0.8, 0.0)).r - c0.r) * 0.5;
+    col.b += (texture(uTex, suv - vec2(px * 0.8, 0.0)).b - c0.b) * 0.5;
+
+    vec3 bl = vec3(0.0);
+    for (int i = 0; i < 8; i++) {
+      float a = float(i) * 0.7854;
+      bl += texture(uTex, vec2(w.x, sy) + vec2(cos(a) * px, sin(a) / texH) * 5.0).rgb;
+    }
+    col += max(bl / 8.0 - 0.38, 0.0) * 0.45;
+
+    float lum = clamp(dot(col, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+    float sg = 0.30 + 0.24 * lum;                      // bright lines swell into their neighbours
+    float beam = exp(-pow((fy - 0.5) / sg, 2.0)) * 1.32;
+    float amt = smoothstep(1.5, 3.0, uRes.y / texH);   // only draw scanlines when they are resolvable
+    col *= mix(1.0, beam, amt) * 1.16;
+
+    float mx = mod(gl_FragCoord.x, 3.0);
+    vec3 pm = mix(vec3(0.76), vec3(1.0), vec3(step(mx, 1.0), step(1.0, mx) * step(mx, 2.0), step(2.0, mx)));
+    col *= mix(vec3(1.0), pm * 1.08, smoothstep(700.0, 1000.0, uRes.y) * 0.8);
+
+    col += 0.05 * exp(-pow(length((uv - vec2(0.2, 0.88)) * vec2(1.0, 1.5)) / 0.45, 2.0));   // glass reflection
+    vec2 v = uv - 0.5;
+    col *= 1.0 - dot(v, v) * 1.0;
+    col *= 0.55 + 0.45 * smoothstep(0.0, 0.07, -rd);                                         // darker toward the bezel
+  }
+  fragColor = vec4(clamp(col, 0.0, 1.0) * mask, 1.0);
+}
+</script>
+
+<script>
+(function () {
+  "use strict";
+  var canvas = document.getElementById("stage");
+  var errBox = document.getElementById("err");
+  var hud = document.getElementById("hud");
+  var modeBtn = document.getElementById("mode");
+  var q = new URLSearchParams(location.search);
+
+  function fail(msg) { errBox.style.display = "flex"; errBox.textContent = msg; }
+
+  // ---------- JS twin of the plan-view geometry (collision + wandering) ----------
+  var C = 8, WT = 0.16;
+  function ihash(x) {
+    x >>>= 0; x ^= x >>> 16; x = Math.imul(x, 0x7feb352d) >>> 0; x ^= x >>> 15;
+    x = Math.imul(x, 0x846ca68b) >>> 0; x ^= x >>> 16; return x >>> 0;
+  }
+  function hf(px, py, salt) {
+    var a = Math.imul(px, 0x9E3779B1) >>> 0;
+    var b = (Math.imul(py, 0x85EBCA6B) + Math.imul(salt, 0xC2B2AE35)) >>> 0;
+    var h = ihash((a ^ ihash(b)) >>> 0);
+    return (h >>> 8) / 16777216;
+  }
+  var HALLR = 0.62;
+  function zoneR(cx, cz) { return hf(Math.floor(cx / 2), Math.floor(cz / 2), 100); }
+  window.__zoneR = zoneR;
+  var CORRR = 0.42, CHW = 1.2;
+  function isCorr(r) { return r >= CORRR && r < HALLR; }
+  function sdb(qx, qy, hx, hy) { var dx = Math.abs(qx) - hx, dy = Math.abs(qy) - hy; return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0); }
+  function armOpen(zx, zz, o) { return hf(zx, zz, 130 + o) < 0.6; }
+  function corrP(x, z, zx, zz) {
+    if (!isCorr(hf(zx, zz, 100))) return 1e9;
+    var qx = x - (zx * 2 + 1) * C, qz = z - (zz * 2 + 1) * C;
+    var d = sdb(qx, qz, 8, 8), cut = sdb(qx, qz, CHW, CHW);
+    if (armOpen(zx, zz, 0)) cut = Math.min(cut, sdb(qx - 10, qz, 10, CHW));
+    if (armOpen(zx - 1, zz, 0)) cut = Math.min(cut, sdb(qx + 10, qz, 10, CHW));
+    if (armOpen(zx, zz, 1)) cut = Math.min(cut, sdb(qx, qz - 10, CHW, 10));
+    if (armOpen(zx, zz - 1, 1)) cut = Math.min(cut, sdb(qx, qz + 10, CHW, 10));
+    return Math.max(d, -cut);
+  }
+  function nearCorr(vx, vz) { return isCorr(zoneR(vx - 1, vz - 1)) || isCorr(zoneR(vx, vz - 1)) || isCorr(zoneR(vx - 1, vz)) || isCorr(zoneR(vx, vz)); }
+  function edgeP(o, li, si) {
+    var r = hf(li, si, 11 + o);
+    var zb = (li & 1) === 0;
+    if (r < 0.26 && !zb) return null;
+    var ca = o === 0 ? [li - 1, si] : [si, li - 1], cb = o === 0 ? [li, si] : [si, li];
+    var ra = zoneR(ca[0], ca[1]), rb = zoneR(cb[0], cb[1]);
+    var hall = Math.max(ra, rb) >= HALLR;
+    var ca_c = isCorr(ra), cb_c = isCorr(rb);
+    if ((ca_c || cb_c) && !hall) return null;
+    var perim = zb && hall;
+    if (r < 0.26 && !perim) return null;
+    if (hall && !perim && hf(li, si, 79) < 0.45) return null;
+    if (hall && !perim) {
+      var zp = li >> 1, za = si >> 1, lo = (si & 1) === 0;
+      var nzx = o === 0 ? zp : (lo ? za - 1 : za + 1), nzz = o === 0 ? (lo ? za - 1 : za + 1) : zp;
+      var zlx = o === 0 ? zp : (lo ? za - 1 : za), zlz = o === 0 ? (lo ? za - 1 : za) : zp;
+      if (isCorr(hf(nzx, nzz, 100)) && armOpen(zlx, zlz, 1 - o)) return null;
+    }
+    var s = hf(li, si, 21 + o), l = hf(li, si, 31 + o);
+    var u0, u1, uc = -1, w = 0, wt = WT;
+    if (perim) {
+      var pr = hf(li, si, 110 + o);
+      u0 = 0; u1 = C;
+      if (pr >= 0.75) {
+        w = pr < 0.92 ? 0.55 + 0.35 * hf(li, si, 51 + o) : 1.5 + 0.7 * hf(li, si, 112 + o);
+        uc = Math.min(Math.max((0.3 + 0.4 * hf(li, si, 41 + o)) * C, w + 1.4), C - w - 1.4);
+      }
+    }
+    if (perim && (ca_c || cb_c)) {
+      var cz = ca_c ? [Math.floor(ca[0] / 2), Math.floor(ca[1] / 2)] : [Math.floor(cb[0] / 2), Math.floor(cb[1] / 2)];
+      uc = -1;
+      if (armOpen(Math.floor(ca[0] / 2), Math.floor(ca[1] / 2), o)) { uc = ((o === 0 ? cz[1] : cz[0]) * 2 + 1 - si) * C; w = CHW; }
+    }
+    if (perim) { }
+    else if (r < 0.46) { u0 = s * 0.4 * C; u1 = Math.min(u0 + (0.3 + 0.4 * l) * C, C); }
+    else if (r < 0.68) { u0 = s * 0.2 * C; u1 = C * (1 - l * 0.2); uc = (0.35 + 0.3 * hf(li, si, 41 + o)) * C;
+      w = hall ? 0.55 + 0.35 * hf(li, si, 51 + o) : 1 + 0.9 * hf(li, si, 51 + o); }
+    else if (r < 0.84) { u0 = s * 0.25 * C; u1 = C * (1 - l * 0.25); if (hall) wt = 0.26; }
+    else { u0 = 0; u1 = C; }
+    return { u0: u0, u1: u1, uc: uc, w: w, wt: wt };
+  }
+  var edgeCache = new Map(), pillCache = new Map();
+  function edgeC(o, li, si) {
+    var k = (((li + 32768) * 65536 + (si + 32768)) * 2) + o, e = edgeCache.get(k);
+    if (e === undefined) { if (edgeCache.size > 60000) edgeCache.clear(); e = edgeP(o, li, si); edgeCache.set(k, e); }
+    return e;
+  }
+  function pillC(vx, vz) {
+    var k = (vx + 32768) * 65536 + (vz + 32768), e = pillCache.get(k);
+    if (e === undefined) {
+      if (pillCache.size > 60000) pillCache.clear();
+      var hx, hz, rr = 0;
+      if ((vx & 1) === 1 && (vz & 1) === 1 && zoneR(vx - 1, vz - 1) >= HALLR) {
+        if (hf(vx, vz, 64) > 0.6) e = null;
+        else { hx = 0.42 + 0.2 * hf(vx, vz, 62); hz = 0.42 + 0.2 * hf(vx, vz, 63); rr = 0.07; e = { hx: hx, hz: hz, rr: rr }; }
+      } else if (hf(vx, vz, 61) > 0.28 || nearCorr(vx, vz)) e = null;
+      else e = { hx: 0.35 + 0.75 * hf(vx, vz, 62), hz: 0.35 + 0.75 * hf(vx, vz, 63), rr: 0 };
+      pillCache.set(k, e);
+    }
+    return e;
+  }
+  function solidDist(x, z) {
+    var best = 1e9, ix = Math.floor(x / C), iz = Math.floor(z / C), o, a, b;
+    for (o = 0; o < 2; o++) {
+      for (a = -1; a <= 2; a++) for (b = -1; b <= 1; b++) {
+        var li = (o === 0 ? ix : iz) + a, si = (o === 0 ? iz : ix) + b;
+        var e = edgeC(o, li, si); if (!e) continue;
+        var lc = li * C, sb = si * C;
+        var pl0 = o === 0 ? x : z, pl1 = o === 0 ? z : x;
+        var qx = Math.abs(pl0 - lc) - e.wt, qy = Math.abs(pl1 - (sb + 0.5 * (e.u0 + e.u1))) - 0.5 * (e.u1 - e.u0);
+        var d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0);
+        if (e.uc >= 0) d = Math.max(d, e.w - Math.abs(pl1 - sb - e.uc));
+        if (d < best) best = d;
+      }
+    }
+    for (a = -1; a <= 2; a++) for (b = -1; b <= 2; b++) {
+      var vx = ix + a, vz = iz + b, pc = pillC(vx, vz);
+      if (!pc) continue;
+      var px = Math.abs(x - vx * C) - pc.hx + pc.rr, pz = Math.abs(z - vz * C) - pc.hz + pc.rr;
+      var dp = Math.hypot(Math.max(px, 0), Math.max(pz, 0)) + Math.min(Math.max(px, pz), 0) - pc.rr;
+      if (dp < best) best = dp;
+    }
+    var zx0 = Math.floor(ix / 2), zz0 = Math.floor(iz / 2);
+    for (a = -1; a <= 1; a++) for (b = -1; b <= 1; b++) { var dc = corrP(x, z, zx0 + a, zz0 + b); if (dc < best) best = dc; }
+    return best;
+  }
+  window.__solidDist = solidDist; window.__edgeP = edgeP;
+
+  // ---------- state ----------
+  var R = 0.3;
+  var st = { x: 0, z: 0, yaw: 0, pitch: -0.02, look: 0, lookP: 0, auto: true, phase: 0, speed: 0, target: 0, retarget: 0, bias: Math.random() * 6 };
+  (function findStart() {
+    var sx = q.has("x") ? parseFloat(q.get("x")) : 12, sz = q.has("z") ? parseFloat(q.get("z")) : 12;
+    if (!q.has("x")) {
+      for (var r = 0; r < 40; r += 0.5) {
+        for (var k = 0; k < 16; k++) {
+          var x = sx + Math.cos(k) * r, z = sz + Math.sin(k) * r;
+          if (solidDist(x, z) > 1.2) { st.x = x; st.z = z; r = 99; break; }
+        }
+      }
+    } else { st.x = sx; st.z = sz; }
+    if (q.has("yaw")) st.yaw = parseFloat(q.get("yaw"));
+    if (q.has("pitch")) st.pitch = parseFloat(q.get("pitch"));
+    if (q.get("auto") === "0") st.auto = false;
+    st.target = st.yaw;
+  })();
+
+  function clearance(x, z, ang, max) {
+    var dx = Math.sin(ang), dz = Math.cos(ang), t = 0.2;
+    while (t < max) { if (solidDist(x + dx * t, z + dz * t) < 0.4) return t; t += 0.3; }
+    return max;
+  }
+  function pickHeading() {
+    var best = -1e9, bestA = st.yaw;
+    for (var k = -8; k <= 8; k++) {
+      var a = st.yaw + k * 0.35;
+      var cl = clearance(st.x, st.z, a, 14);
+      var score = cl - 1.6 * Math.abs(k * 0.35) + 2.2 * Math.sin(st.bias + k * 0.7 + st.x * 0.01);
+      if (score > best) { best = score; bestA = a; }
+    }
+    st.target = bestA;
+  }
+  function setAuto(v) {
+    st.auto = v; modeBtn.textContent = v ? "Auto-wander" : "Manual";
+    modeBtn.setAttribute("aria-pressed", String(v));
+  }
+  setAuto(st.auto);
+  modeBtn.addEventListener("click", function () { setAuto(!st.auto); });
+  var vhsBtn = document.getElementById("vhs");
+  var crtBtn = document.getElementById("crt");
+  var vhsOn = q.get("vhs") !== "0" && !q.has("debug");
+  var crtOn = q.get("crt") === "1" && !q.has("debug");
+  var osdKey = "";
+  function setVhs(v) { vhsOn = v; vhsBtn.setAttribute("aria-pressed", String(v)); osdKey = ""; }
+  function setCrt(v) { crtOn = v; crtBtn.setAttribute("aria-pressed", String(v)); }
+  vhsBtn.addEventListener("click", function () { setVhs(!vhsOn); });
+  crtBtn.addEventListener("click", function () { setCrt(!crtOn); });
+  setVhs(vhsOn); setCrt(crtOn);
+  var dateStr = (function () {
+    var d = new Date(), M = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+    return M[d.getMonth()] + ". " + d.getDate() + " " + d.getFullYear();
+  })();
+  try { if (document.fonts && document.fonts.load) document.fonts.load("28px VT323").then(function () { osdKey = ""; }); } catch (_) {}
+
+  // ---------- input ----------
+  var keys = {}, dragging = false, lx = 0, ly = 0;
+  addEventListener("keydown", function (e) {
+    var k = e.key.toLowerCase();
+    if (k === " ") { setAuto(!st.auto); e.preventDefault(); return; }
+    if (k === "v") { setVhs(!vhsOn); return; }
+    if (k === "c") { setCrt(!crtOn); return; }
+    keys[k] = true;
+    if ("wasdqe".indexOf(k) >= 0 || k.indexOf("arrow") === 0) {
+      if (st.auto) { st.yaw += st.look; st.look = 0; setAuto(false); }
+      if (k.indexOf("arrow") === 0) e.preventDefault();
+    }
+    hud.classList.remove("dim");
+  });
+  addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+  canvas.addEventListener("pointerdown", function (e) {
+    dragging = true; lx = e.clientX; ly = e.clientY; canvas.classList.add("drag");
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!dragging) return;
+    var dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    if (st.auto) st.look -= dx * 0.004; else st.yaw -= dx * 0.004;
+    st.pitch = Math.max(-1.2, Math.min(1.2, st.pitch + dy * 0.004));
+  });
+  function endDrag() { dragging = false; canvas.classList.remove("drag"); }
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  setTimeout(function () { hud.classList.add("dim"); }, 9000);
+
+  // ---------- GL ----------
+  var gl = canvas.getContext("webgl2", { antialias: false, powerPreference: "high-performance", preserveDrawingBuffer: q.has("shot") });
+  if (!gl) { fail("This browser has no WebGL2, which the shader needs."); return; }
+  var vsSrc = "#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+  function sh(type, src) {
+    var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { throw new Error(gl.getShaderInfoLog(s)); }
+    return s;
+  }
+  var prog, post;
+  try {
+    var fsText = document.getElementById("fs").textContent.replace(/^\s+/, "");
+    prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fsText));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    post = gl.createProgram();
+    gl.attachShader(post, sh(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(post, sh(gl.FRAGMENT_SHADER, document.getElementById("post").textContent.replace(/^\s+/, "")));
+    gl.linkProgram(post);
+    if (!gl.getProgramParameter(post, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(post));
+  } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
+  gl.useProgram(prog);
+  var U = {};
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  gl.bindVertexArray(gl.createVertexArray());
+  var P = {};
+  ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
+  var tex = gl.createTexture(), fbo = gl.createFramebuffer(), texW = 0, texH = 0;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  var osdTex = gl.createTexture(), osdCv = document.createElement("canvas"), osdCtx = osdCv.getContext("2d");
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, osdTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.activeTexture(gl.TEXTURE0);
+
+  // camcorder text is drawn into a 2D canvas and baked into the picture, so the CRT warps and smears it too
+  function updateOsd(sec) {
+    var blink = Math.floor((performance.now() - t0) / 800) % 2 === 0;
+    var key = sec + (blink ? "a" : "b") + texH;
+    if (key === osdKey || osdCv.width < 2) return;
+    osdKey = key;
+    var W = osdCv.width, Hh = osdCv.height;
+    osdCtx.clearRect(0, 0, W, Hh);
+    var fs = Math.round(Hh * 0.075), m = Math.round(Hh * 0.06);
+    osdCtx.font = fs + "px VT323, ui-monospace, Menlo, monospace";
+    osdCtx.textBaseline = "top";
+    if (blink) { osdCtx.fillStyle = "#ff3b30"; osdCtx.beginPath(); osdCtx.arc(m + fs * 0.3, m + fs * 0.5, fs * 0.28, 0, 6.2832); osdCtx.fill(); }
+    osdCtx.fillStyle = "#f4f1e8";
+    osdCtx.fillText("REC", m + fs * 0.9, m);
+    var pad = function (n) { return String(n).padStart(2, "0"); };
+    osdCtx.fillText("SP 0:" + pad(Math.floor(sec / 60) % 60) + ":" + pad(sec % 60), m, m + fs * 1.05);
+    osdCtx.fillText(dateStr, m, m + fs * 2.1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, osdTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, osdCv);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  var orgC = [0, 0];
+  var scale = q.has("scale") ? parseFloat(q.get("scale")) : 0.7;
+  var fixedScale = q.has("scale");
+  var ftAvg = 16, last = performance.now(), t0 = last, frame = 0;
+  var debug = q.has("debug") ? 1 : 0;
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    var cw = canvas.clientWidth * dpr, ch = canvas.clientHeight * dpr;
+    if (ch > 1080) { cw *= 1080 / ch; ch = 1080; }
+    cw = Math.max(2, Math.floor(cw)); ch = Math.max(2, Math.floor(ch));
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    var w = cw * scale, h = ch * scale;
+    var cap = (vhsOn || crtOn) ? 480 : 720;       // the tape look needs few lines; the clean picture is capped so it stays fast
+    if (h > cap) { w *= cap / h; h = cap; }
+    w = Math.max(2, Math.floor(w)); h = Math.max(2, Math.floor(h));
+    if (texW !== w || texH !== h) {
+      osdCv.width = w; osdCv.height = h; osdKey = "";
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      texW = w; texH = h;
+    }
+  }
+
+  function step(dt) {
+    var ax = st.x, az = st.z, move = 0, strafe = 0;
+    if (st.auto) {
+      st.retarget -= dt;
+      if (st.retarget <= 0) { pickHeading(); st.retarget = 0.45; st.bias += 0.35; }
+      var dy = Math.atan2(Math.sin(st.target - st.yaw), Math.cos(st.target - st.yaw));
+      st.yaw += dy * Math.min(1, dt * 1.6);
+      var cl = clearance(st.x, st.z, st.yaw, 3);
+      var want = Math.min(1.35, 0.35 + cl * 0.4);
+      st.speed += (want - st.speed) * Math.min(1, dt * 2);
+      move = st.speed;
+      st.look *= Math.exp(-dt * 0.6);
+    } else {
+      var run = keys["shift"] ? 2.0 : 1.0;
+      if (keys["w"] || keys["arrowup"]) move += 1.5 * run;
+      if (keys["s"] || keys["arrowdown"]) move -= 1.2 * run;
+      if (keys["d"]) strafe += 1.2 * run;
+      if (keys["a"]) strafe -= 1.2 * run;
+      if (keys["arrowleft"] || keys["q"]) st.yaw += dt * 1.6;
+      if (keys["arrowright"] || keys["e"]) st.yaw -= dt * 1.6;
+      st.speed = Math.abs(move) + Math.abs(strafe);
+    }
+    var fx = Math.sin(st.yaw), fz = Math.cos(st.yaw);
+    st.x += (fx * move + fz * strafe) * dt;
+    st.z += (fz * move - fx * strafe) * dt;
+    for (var i = 0; i < 4; i++) {
+      var d = solidDist(st.x, st.z);
+      if (d >= R) break;
+      var e = 0.02;
+      var gx = solidDist(st.x + e, st.z) - solidDist(st.x - e, st.z);
+      var gz = solidDist(st.x, st.z + e) - solidDist(st.x, st.z - e);
+      var gl2 = Math.hypot(gx, gz) || 1;
+      st.x += (gx / gl2) * (R - d + 0.002); st.z += (gz / gl2) * (R - d + 0.002);
+    }
+    var moved = Math.hypot(st.x - ax, st.z - az);
+    st.phase += moved * 4.2;
+    if (st.auto && dt > 0 && moved < move * dt * 0.25) st.retarget = 0;
+  }
+
+  function draw(now) {
+    var dt = Math.min(0.05, (now - last) / 1000); last = now;
+    ftAvg += ((dt * 1000) - ftAvg) * 0.1;
+    if (!fixedScale && frame % 10 === 9) {
+      if (ftAvg > 24 && scale > 0.3) scale = Math.max(0.3, scale * 0.86);
+      else if (ftAvg < 14 && scale < 1.0) scale = Math.min(1.0, scale * 1.06);
+    }
+    if (!q.has("freeze")) step(dt);
+    // re-origin to keep float precision (multiples of 48 m = 6 cells)
+    var lxm = st.x - orgC[0] * C, lzm = st.z - orgC[1] * C;
+    if (Math.abs(lxm) > 160) orgC[0] += 6 * Math.round(lxm / 48);
+    if (Math.abs(lzm) > 160) orgC[1] += 6 * Math.round(lzm / 48);
+    lxm = st.x - orgC[0] * C; lzm = st.z - orgC[1] * C;
+
+    resize();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.useProgram(prog);
+    gl.viewport(0, 0, texW, texH);
+    var bob = Math.sin(st.phase) * 0.028 * Math.min(1, st.speed);
+    var sway = Math.sin(st.phase * 0.5) * 0.006 * Math.min(1, st.speed);
+    var tsec = q.has("t") ? parseFloat(q.get("t")) : (now - t0) / 1000;
+    gl.uniform2f(U.uRes, texW, texH);
+    gl.uniform1f(U.uTime, tsec);
+    gl.uniform3f(U.uPos, lxm, 1.62 + bob, lzm);
+    gl.uniform2f(U.uAng, st.yaw + (st.auto ? st.look : 0) + sway, st.pitch);
+    gl.uniform2i(U.uOrgC, orgC[0], orgC[1]);
+    gl.uniform2i(U.uOrgL, (orgC[0] / 2) * 5, (orgC[1] / 3) * 10);
+    gl.uniform2i(U.uOrgT, orgC[0] * 10, orgC[1] * 10);
+    gl.uniform1i(U.uDebug, debug);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (vhsOn) updateOsd(Math.max(0, Math.floor((now - t0) / 1000)));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(post);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, osdTex);
+    gl.uniform1i(P.uTex, 0); gl.uniform1i(P.uOsd, 1);
+    gl.uniform2f(P.uRes, canvas.width, canvas.height); gl.uniform2f(P.uTexRes, texW, texH);
+    gl.uniform1f(P.uTime, tsec); gl.uniform1f(P.uVhs, vhsOn ? 1 : 0); gl.uniform1f(P.uCrt, crtOn ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE0);
+    frame++;
+    if (!q.has("freeze") || frame < 3) requestAnimationFrame(draw);
+    else window.__done = true;
+  }
+  window.__state = st; window.__frames = function () { return frame; };
+  requestAnimationFrame(draw);
+})();
+</script>
+
+</body></html>
