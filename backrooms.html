@@ -20,8 +20,8 @@
 :root[data-theme="dark"] { --bg: #120f05; --fg: #f1e7b4; --muted: #c2b479; color-scheme: dark; }
 html, body { height: 100%; }
 body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); overflow: hidden; }
-#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: var(--bg); touch-action: none; cursor: grab; }
-#stage.drag { cursor: grabbing; }
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: var(--bg); touch-action: none; cursor: crosshair; }
+#stage.drag { cursor: none; }
 #hud {
   position: fixed; left: 0; bottom: 0;
   padding: 12px max(16px, env(safe-area-inset-left, 0px)) calc(14px + env(safe-area-inset-bottom, 0px));
@@ -48,7 +48,7 @@ body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); ove
 
 <canvas id="stage" aria-label="Endless yellow office rooms rendered in real time"></canvas>
 <div id="ctl"><button id="vhs" class="pill" type="button" aria-pressed="true">VHS</button><button id="crt" class="pill" type="button" aria-pressed="false">CRT</button><button id="mode" class="pill" type="button">Auto-wander</button></div>
-<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>drag to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
+<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>hold click to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
 <div id="err"></div>
 
 <script id="fs" type="x-shader/x-fragment">#version 300 es
@@ -269,6 +269,10 @@ vec3 calcN(vec3 p){
 float gSoffit = 0.0, gSoffitVis = 0.0;
 
 // ---------- lights ----------
+// 0 = lit, 1 = a dead patch of the building: broad blobs, roughly 12 m across, fixed to the map
+float darkAt(vec2 xz){ return smoothstep(0.44, 0.84, vn(xz / 12.0, (uOrgC * 2) / 3, 170u)); }
+// squared so the fade looks even on screen, after tone mapping and gamma
+float lampLevel(vec2 xz){ float k = 1.0 - darkAt(xz); return k * k; }
 // x, height, z, brightness. Offices have fluorescent strips; halls have round downlights on a regular grid.
 vec4 fixture(ivec2 id){
   vec2 xz = vec2(float(id.x - uOrgL.x) * LX + LOX, float(id.y - uOrgL.y) * LZ + LOZ);
@@ -290,6 +294,7 @@ vec4 fixture(ivec2 id){
       }
     }
   }
+  if (r < CORRR) on *= lampLevel(xz);
   return vec4(xz.x, heightR(r) - 0.05, xz.y, on);
 }
 
@@ -307,21 +312,24 @@ vec4 fixtureC(ivec2 id){
     else if (ex && (d.x > 0.0 ? armOpen(zn, 0) : armOpen(zn - ivec2(1, 0), 0))) on = 1.0;
     else if (nz && (d.y > 0.0 ? armOpen(zn, 1) : armOpen(zn - ivec2(0, 1), 1))) on = 1.0;
   }
+  on *= lampLevel(xz);
+  if (hf(id, 171u) < 0.18) on = 0.0;
   return vec4(xz.x, OFFH - 0.05, xz.y, on);
 }
 ivec2 latticeAt(vec2 q){ return ivec2(floor((q - 8.0) / CS + 0.5)) + (uOrgC / 2) * 5; }
 
 float ambOcc(vec3 p, vec3 n, float Hz){
-  float occ = 0.0, sca = 1.0;
+  vec3 occ = vec3(0.0); float sca = 1.0;            // walls, floor, ceiling
   for (int i = 0; i < 5; i++) {
     float h = 0.06 + 0.28 * float(i) * float(i) * 0.5 + 0.1 * float(i);
     float m; float d = scene(p + n * h, m);
     // the ceiling only occludes surfaces that can see it; counting it for floors made the carpet jump at every ceiling-height border
     float dCeil = (n.y > 0.5) ? 1e5 : Hz - (p.y + n.y * h);
-    d = min(d, min(p.y + n.y * h, dCeil));
-    occ += (h - d) * sca; sca *= 0.62;
+    // taking the min of all three left diagonal creases (diamonds) where they met
+    occ += max(h - vec3(d, p.y + n.y * h, dCeil), 0.0) * sca; sca *= 0.62;
   }
-  return clamp(1.0 - 0.55 * occ, 0.0, 1.0);
+  vec3 a = clamp(1.0 - 0.55 * occ, 0.0, 1.0);
+  return a.x * a.y * a.z;
 }
 
 // 0 in offices, 1 in halls, blended smoothly between the centres of neighbouring wall cells so lighting never jumps at a zone border
@@ -345,6 +353,10 @@ float corrness(vec3 p){
 
 void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec3 bounce){
   float wgt = 1.0 - smoothstep(1.0, 3.6, length(p.xz - fx.xz));
+  if (fx.y < 3.0) {   // offices and hallways: one long even falloff, so a lamp's pool has no visible inner or outer edge
+    vec2 dp = p.xz - fx.xz;
+    wgt = 0.86 * (1.0 - smoothstep(0.0, 1.0, dot(dp, dp) / (3.6 * 3.6)));   // 0.86 keeps the average brightness about the same
+  }
   if (wgt <= 0.0 || fx.w <= 0.0) return;
   float gain = isCorr(zoneR(ivec2(floor(fx.xz / C)) + uOrgC)) ? 0.8 : 1.0;   // hallways are dimmer
   if (fx.y > 3.0) { wgt = max(wgt - 0.03, 0.0) / 0.97; if (wgt <= 0.0) return; }
@@ -357,17 +369,21 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   float res = 1.0, t = 0.08 + (tall ? 0.04 : 0.14) * hf(ivec2(gl_FragCoord.xy), 7u); vec3 so = p + n * (tall ? (isCeil ? 0.3 : 0.1) : 0.04); float m;
   if (tall) { dv = L - vec3(0.0, 0.25, 0.0) - so; dl = length(dv); }
   vec3 sl = tall ? dv / dl : l;
-  int nsh = gSoffit > 0.99 ? 0 : tall ? 56 : (!isCeil && wgt > 0.05) ? 11 : 0;   // very faint office lights skip it too, faded in smoothly below
+  int nsh = gSoffit > 0.99 ? 0 : tall ? 56 : (!isCeil && wgt > 0.004) ? 12 : 0;   // very faint office lights skip it too, faded in smoothly below
   for (int k = 0; k < nsh; k++) {
+    // office samples are spread evenly along the ray, so they move smoothly from pixel to pixel: no rings, no grain
+    if (!tall) t = mix(0.1, max(dl - 0.15, 0.1), float(k) / 11.0);
     float h = scene(so + sl * t, m);
     res = min(res, (tall ? 7.0 : 1.3) * h / t);
     if (tall && 7.0 * (h - (dl - t)) > dl) break;
-    t += clamp(h, tall ? 0.035 : 0.1, tall ? 0.26 : 0.55);
-    if (t > dl - 0.15 || res < 0.002) break;
+    if (res < 0.002) break;
+    if (tall) {
+      t += clamp(h, 0.035, 0.26);
+      if (t > dl - 0.15) break;
+    }
   }
   float vis = clamp(res, 0.0, 1.0); vis = vis * vis * (3.0 - 2.0 * vis);
-  if (!tall) vis = mix(1.0, vis, smoothstep(0.05, 0.3, wgt));
-  if (tall) vis = mix(vis, gSoffitVis, gSoffit); else vis = mix(vis, 1.0, gSoffit);
+    if (tall) vis = mix(vis, gSoffitVis, gSoffit); else vis = mix(vis, 1.0, gSoffit);
   float ndl = isCeil ? 0.0 : clamp((dot(n, l) + 0.6) / 1.6, 0.0, 1.0);
   ndl *= ndl * (1.0 - gSoffit);
   float cosL = clamp(l.y, 0.0, 1.0);
@@ -393,6 +409,7 @@ vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
   vec3 lc = vec3(1.0, 0.95, 0.80);
   vec3 amb = vec3(0.165, 0.150, 0.088);
   float aoE = ao + (1.0 - ao) * 0.65 * hw;
+  amb *= pow(0.3, darkAt(p.xz) * (1.0 - hw));
   vec3 lit = lc * (direct * 4.4 + bounce * 0.50 * aoE) + amb * aoE * mix(1.0, 1.5, hw);
   lit *= mix(vec3(1.0), vec3(0.72, 0.70, 0.62), cn);
   return lit * mix(vec3(1.0), vec3(0.60, 0.583, 0.517), hw);      // halls are lit more softly and dimly than the offices
@@ -505,14 +522,15 @@ vec3 ceilMat(vec3 p, float fw, float Hp, out float emis, out float halo){
 vec3 render(vec3 ro, vec3 rd, float pixAng){
   float tF = (rd.y < -1e-4) ? -ro.y / rd.y : 1e5;
   float tMax = min(tF, 90.0);
-  float t = 0.05, mat = 0.0; bool hit = false;
-  for (int i = 0; i < 140; i++) {
+  float t = 0.05, mat = 0.0, nearMat = 0.0; bool hit = false;
+  for (int i = 0; i < 220; i++) {
     vec3 p = ro + rd * t;
     float m; float dW = scene(p, m);
     ivec2 cell = ivec2(floor(p.xz / C));
     float dC = ceilD(p, cell);
     float d = min(dW, dC);
     if (d < 0.0012 + 0.0006 * t) { hit = true; mat = (dC < dW) ? 4.0 : m; break; }
+    nearMat = (dC < dW) ? 4.0 : m;
     float stp = d * 0.88;
     if (rd.y > 1e-3) {
       // shallow rays towards the ceiling would crawl: jump to the ceiling plane or the cell edge, whichever is first
@@ -524,8 +542,11 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     t += stp;
     if (t >= tMax) break;
   }
+  // A ray skimming along a wall can run out of steps just short of it. It is right against that surface,
+  // so draw the surface: leaving it as a miss let the haze show through as see-through slits.
+  if (!hit && t < tMax - 0.01) { hit = true; mat = nearMat; }
   vec3 fogc = vec3(0.30, 0.26, 0.11);
-  if (!hit && (tF > 89.0 || t < tMax - 0.01)) return fogc;
+  if (!hit && tF > 89.0) return fogc;
   vec3 p, n; vec3 alb; bool ceilHit = false; float emis = 0.0, halo = 0.0, Hz;
   if (hit) {
     p = ro + rd * t; n = calcN(p);
@@ -573,7 +594,7 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
   if (emis > 0.0) col = mix(col, vec3(1.0, 0.97, 0.86) * 5.5, emis);
   col += vec3(1.0, 0.95, 0.80) * halo * 0.35;
   float fog = 1.0 - exp(-t * 0.016);
-  col = mix(col, fogc * 0.7, fog);
+  col = mix(col, fogc * 0.7 * mix(1.0, 0.2, darkAt(p.xz) * (1.0 - hallness(p))), fog);
   return col;
 }
 
@@ -959,14 +980,28 @@ void main(){
   canvas.addEventListener("pointerdown", function (e) {
     dragging = true; lx = e.clientX; ly = e.clientY; canvas.classList.add("drag");
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    if (e.pointerType === "mouse" && e.button === 0 && canvas.requestPointerLock) {
+      try { var p = canvas.requestPointerLock(); if (p && p.catch) p.catch(function () {}); } catch (_) {}
+    }
   });
   canvas.addEventListener("pointermove", function (e) {
     if (!dragging) return;
-    var dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
-    if (st.auto) st.look -= dx * 0.004; else st.yaw -= dx * 0.004;
-    st.pitch = Math.max(-1.2, Math.min(1.2, st.pitch + dy * 0.004));
+    var locked = document.pointerLockElement === canvas;
+    var dx = locked ? e.movementX : e.clientX - lx, dy = locked ? e.movementY : e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    if (st.auto) st.look += dx * 0.004; else st.yaw += dx * 0.004;
+    st.pitch = Math.max(-1.2, Math.min(1.2, st.pitch - dy * 0.004));
   });
-  function endDrag() { dragging = false; canvas.classList.remove("drag"); }
+  function endDrag() {
+    dragging = false; canvas.classList.remove("drag");
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+  }
+  var wasLocked = false;
+  document.addEventListener("pointerlockchange", function () {
+    var locked = document.pointerLockElement === canvas;
+    if (locked && !dragging) document.exitPointerLock();      // button was released before the lock arrived
+    else if (!locked && wasLocked) endDrag();                 // Esc or a lost window
+    wasLocked = locked;
+  });
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
   setTimeout(function () { hud.classList.add("dim"); }, 9000);
@@ -1085,8 +1120,8 @@ void main(){
       if (keys["s"] || keys["arrowdown"]) move -= 1.2 * run;
       if (keys["d"]) strafe += 1.2 * run;
       if (keys["a"]) strafe -= 1.2 * run;
-      if (keys["arrowleft"] || keys["q"]) st.yaw += dt * 1.6;
-      if (keys["arrowright"] || keys["e"]) st.yaw -= dt * 1.6;
+      if (keys["arrowleft"] || keys["q"]) st.yaw -= dt * 1.6;
+      if (keys["arrowright"] || keys["e"]) st.yaw += dt * 1.6;
       st.speed = Math.abs(move) + Math.abs(strafe);
     }
     var fx = Math.sin(st.yaw), fz = Math.cos(st.yaw);
