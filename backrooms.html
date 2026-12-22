@@ -48,7 +48,7 @@ body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); ove
 
 <canvas id="stage" aria-label="Endless yellow office rooms rendered in real time"></canvas>
 <div id="ctl"><button id="vhs" class="pill" type="button" aria-pressed="true">VHS</button><button id="crt" class="pill" type="button" aria-pressed="false">CRT</button><button id="mode" class="pill" type="button">Auto-wander</button></div>
-<div id="hud"><b>Level 0</b><span>drag to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
+<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>drag to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
 <div id="err"></div>
 
 <script id="fs" type="x-shader/x-fragment">#version 300 es
@@ -64,6 +64,7 @@ uniform ivec2 uOrgC;     // origin in wall cells (multiple of 6)
 uniform ivec2 uOrgL;     // origin in light cells
 uniform ivec2 uOrgT;     // origin in ceiling tiles
 uniform int   uDebug;
+uniform uint  uSeed;     // scrambled map seed
 
 const float C     = 8.0;    // wall grid cell, metres
 const float WT    = 0.16;   // wall half thickness
@@ -83,7 +84,7 @@ uint ihash(uint x){
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
 float hf(ivec2 p, uint salt){
-  uint h = ihash(uint(p.x) * 0x9E3779B1u ^ ihash(uint(p.y) * 0x85EBCA6Bu + salt * 0xC2B2AE35u));
+  uint h = ihash(uint(p.x) * 0x9E3779B1u ^ ihash(uint(p.y) * 0x85EBCA6Bu + salt * 0xC2B2AE35u + uSeed));
   return float(h >> 8u) * (1.0 / 16777216.0);
 }
 float vn(vec2 q, ivec2 off, uint salt){
@@ -735,6 +736,14 @@ void main(){
 
   function fail(msg) { errBox.style.display = "flex"; errBox.textContent = msg; }
 
+  // ---------- map seed ----------
+  // A new map on every load or reload. A link or bookmark with ?seed=N opens that map again.
+  var seed = parseInt(q.get("seed"), 10);
+  var nav = window.performance && performance.getEntriesByType && performance.getEntriesByType("navigation")[0];
+  if (!(seed >= 0) || (nav && nav.type === "reload")) seed = 1 + Math.floor(Math.random() * 999999);
+  try { var u = new URL(location.href); u.searchParams.set("seed", seed); history.replaceState(null, "", u); } catch (_) {}
+  document.getElementById("seed").textContent = seed;
+
   // ---------- JS twin of the plan-view geometry (collision + wandering) ----------
   var C = 8, WT = 0.16;
   function ihash(x) {
@@ -743,10 +752,11 @@ void main(){
   }
   function hf(px, py, salt) {
     var a = Math.imul(px, 0x9E3779B1) >>> 0;
-    var b = (Math.imul(py, 0x85EBCA6B) + Math.imul(salt, 0xC2B2AE35)) >>> 0;
+    var b = (Math.imul(py, 0x85EBCA6B) + Math.imul(salt, 0xC2B2AE35) + seedH) >>> 0;
     var h = ihash((a ^ ihash(b)) >>> 0);
     return (h >>> 8) / 16777216;
   }
+  var seedH = ihash(seed >>> 0);
   var HALLR = 0.62;
   function zoneR(cx, cz) { return hf(Math.floor(cx / 2), Math.floor(cz / 2), 100); }
   window.__zoneR = zoneR;
@@ -853,6 +863,21 @@ void main(){
   }
   window.__solidDist = solidDist; window.__edgeP = edgeP;
 
+  // flood fill on a half-metre grid: can you walk 25 m away from here?
+  function canLeave(x, z) {
+    var seen = new Set(["0,0"]), todo = [[0, 0]], D = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    while (todo.length) {
+      var c = todo.pop();
+      if (Math.hypot(c[0], c[1]) > 50) return true;
+      for (var d = 0; d < 4; d++) {
+        var i = c[0] + D[d][0], j = c[1] + D[d][1], k = i + "," + j;
+        if (seen.has(k)) continue;
+        if (solidDist(x + i * 0.5, z + j * 0.5) > 0.3) { seen.add(k); todo.push([i, j]); }
+      }
+    }
+    return false;
+  }
+
   // ---------- state ----------
   var R = 0.3;
   var st = { x: 0, z: 0, yaw: 0, pitch: -0.02, look: 0, lookP: 0, auto: true, phase: 0, speed: 0, target: 0, retarget: 0, bias: Math.random() * 6 };
@@ -862,13 +887,20 @@ void main(){
       for (var r = 0; r < 40; r += 0.5) {
         for (var k = 0; k < 16; k++) {
           var x = sx + Math.cos(k) * r, z = sz + Math.sin(k) * r;
-          if (solidDist(x, z) > 1.2) { st.x = x; st.z = z; r = 99; break; }
+          if (solidDist(x, z) > 1.2 && canLeave(x, z)) { st.x = x; st.z = z; r = 99; break; }
         }
       }
     } else { st.x = sx; st.z = sz; }
     if (q.has("yaw")) st.yaw = parseFloat(q.get("yaw"));
     if (q.has("pitch")) st.pitch = parseFloat(q.get("pitch"));
     if (q.get("auto") === "0") st.auto = false;
+    if (!q.has("yaw")) {
+      var far = 0;
+      for (var j = 0; j < 16; j++) {
+        var a = j * Math.PI / 8, c = clearance(st.x, st.z, a, 20);
+        if (c > far) { far = c; st.yaw = a; }
+      }
+    }
     st.target = st.yaw;
   })();
 
@@ -964,7 +996,7 @@ void main(){
   } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
   gl.useProgram(prog);
   var U = {};
-  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
   gl.bindVertexArray(gl.createVertexArray());
   var P = {};
   ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
@@ -1103,6 +1135,7 @@ void main(){
     gl.uniform2i(U.uOrgL, (orgC[0] / 2) * 5, (orgC[1] / 3) * 10);
     gl.uniform2i(U.uOrgT, orgC[0] * 10, orgC[1] * 10);
     gl.uniform1i(U.uDebug, debug);
+    gl.uniform1ui(U.uSeed, seedH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (vhsOn) updateOsd(Math.max(0, Math.floor((now - t0) / 1000)));
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
