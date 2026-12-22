@@ -322,7 +322,8 @@ float ambOcc(vec3 p, vec3 n, float Hz){
   vec3 occ = vec3(0.0); float sca = 1.0;            // walls, floor, ceiling
   for (int i = 0; i < 5; i++) {
     float h = 0.06 + 0.28 * float(i) * float(i) * 0.5 + 0.1 * float(i);
-    float m; float d = scene(p + n * h, m);
+    // on floors and ceilings the long samples only see walls sideways, and the nearest one changes along diagonals: skip them
+    float m; float d = (abs(n.y) > 0.5 && i > 2) ? h : scene(p + n * h, m);
     // the ceiling only occludes surfaces that can see it; counting it for floors made the carpet jump at every ceiling-height border
     float dCeil = (n.y > 0.5) ? 1e5 : Hz - (p.y + n.y * h);
     // taking the min of all three left diagonal creases (diamonds) where they met
