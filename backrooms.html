@@ -69,6 +69,7 @@ uniform uint  uSeed;     // scrambled map seed
 const float C     = 8.0;    // wall grid cell, metres
 const float WT    = 0.16;   // wall half thickness
 const float HWH   = 1.05;   // office half wall height
+const float BUSY  = 0.65;   // share of office blocks that are densely walled
 const float TILE  = 0.8;    // ceiling tile
 const float LX    = 3.2;    // fixture spacing
 const float LZ    = 2.4;
@@ -99,6 +100,7 @@ float vn(vec2 q, ivec2 off, uint salt){
 // ---------- zones: each 2x2 block of wall cells is an office or a tall hall ----------
 // The layout (zone type, which hallway arms are open) is worked out once in the JS and read from a table: see zoneInfo there.
 uniform highp sampler2D uZones;
+uniform highp sampler2D uHoles;   // per cell: x0, z0, x1, z1 of the hole in metres (x1 = 0: none); x0 also carries flags
 uniform ivec2 uZoneBase;
 vec2 zoneTx(ivec2 zn){ return texelFetch(uZones, clamp(zn - uZoneBase, ivec2(0), ivec2(127)), 0).rg; }
 float zoneType(ivec2 zn){ return zoneTx(zn).r; }
@@ -106,6 +108,12 @@ float zoneR(ivec2 cell){ return zoneType(ivec2(floor(vec2(cell) * 0.5))); }
 float heightR(float r){ return r < HALLR ? OFFH : 4.8 + 1.7 * (r - HALLR) / (1.0 - HALLR); }
 float zoneH(ivec2 cell){ return heightR(zoneR(cell)); }
 bool isCorr(float r){ return r >= CORRR && r < HALLR; }
+bool gridZone(ivec2 zn){ return (int(zoneTx(zn).g) & 4) != 0; }
+vec4 holeTx(ivec2 cell, out int flags){          // flags: bit 4 = grid of four, bit 5 = a pillar stands at this cell's min corner
+  vec4 h = texelFetch(uHoles, clamp(cell - 2 * uZoneBase, ivec2(0), ivec2(255)), 0);
+  flags = int(floor(h.x / 16.0)); h.x -= 16.0 * float(flags);
+  return h;
+}
 bool armOpen(ivec2 zl, int o){ return (int(zoneTx(zl).g) & (1 << o)) != 0; }
 ivec2 zoneOf(ivec2 cell){ return ivec2(floor(vec2(cell) * 0.5)); }
 float sdb(vec2 q, vec2 he){ vec2 d = abs(q) - he; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }
@@ -117,20 +125,28 @@ void edgeD(vec3 p, int o, int li, int si, inout float best, inout float mat){
   float r = hf(id, 11u + uo);
   bool zb = (li & 1) == 0;                      // this line is on a zone border
   // office walls line up into partitions: stretches of two segments (16 m) on a grid line that are walled right across
-  bool part = hf(ivec2(li, (si + li) >> 1), 144u + uo) < 0.5;
+  // Each 16 m block is either busy (most of them: more partitions, more pieces between) or open.
+  bool busy = hf(zoneOf((o == 0) ? ivec2(li - 1, si) : ivec2(si, li - 1)), 160u) < BUSY;
+  bool part = hf(ivec2(li, (si + li) >> 1), 144u + uo) < (busy ? 0.85 : 0.4);
   if (r < 0.26 && !zb && !part) return;
   // the two cells this wall separates; it rises to the taller of their ceilings
   ivec2 ca = (o == 0) ? ivec2(li - 1, si) : ivec2(si, li - 1);
   ivec2 cb = (o == 0) ? ivec2(li, si)     : ivec2(si, li);
-  float ra = zoneR(ca), rb = zoneR(cb);
+  vec2 ta = zoneTx(zoneOf(ca)), tb = zoneTx(zoneOf(cb));
+  float ra = ta.r, rb = tb.r;
   float h = max(heightR(ra), heightR(rb));
   float hlow = min(heightR(ra), heightR(rb));
   bool hall = max(ra, rb) >= HALLR;
   bool ca_c = isCorr(ra), cb_c = isCorr(rb);
+  bool grid = ((int(ta.g) | int(tb.g)) & 4) != 0;
+  if (grid && !hall) {
+    if (zoneOf(ca) == zoneOf(cb) || ca_c || cb_c || hf(id, 162u + uo) >= 0.18) return;
+  }
   if ((ca_c || cb_c) && !hall) return;           // a hallway is a solid block with a slot cut through it, it needs no walls of its own
   bool perim = zb && hall;                      // every border of a hall is a full-height wall with openings
+  if (grid && !hall) { r = 0.9; part = true; }    // a solid wall
   if (r < 0.26 && !perim && (hall || !part)) return;
-  if (!hall && !part && r < 0.62) return;          // between partitions an office is mostly open floor
+  if (!hall && !part && r < (busy ? 0.15 : 0.62)) return;   // open blocks are mostly bare floor between partitions
   if (hall && !perim && hf(id, 79u) < 0.45) return;      // inside a hall, fewer dividing walls than in an office
   if (!perim && (li & 1) == 1) {                          // ...and no dividing wall, office or hall, may run into a hallway mouth
     int zp = li >> 1, za = si >> 1; bool lo = (si & 1) == 0;
@@ -213,9 +229,6 @@ void corrD(vec3 p, ivec2 zn, inout float best, inout float mat){
   d = max(d, -cut);
   if (d < best) { best = d; mat = 6.0; }
 }
-bool nearCorr(ivec2 v){
-  return isCorr(zoneR(v + ivec2(-1, -1))) || isCorr(zoneR(v + ivec2(0, -1))) || isCorr(zoneR(v + ivec2(-1, 0))) || isCorr(zoneR(v));
-}
 void pillarD(vec3 p, ivec2 v, inout float best, inout float mat){
   vec2 he, c = vec2(v - uOrgC) * C; float rr = 0.0;
   if ((v.x & 1) == 1 && (v.y & 1) == 1 && zoneR(v - ivec2(1)) >= HALLR) {
@@ -223,7 +236,8 @@ void pillarD(vec3 p, ivec2 v, inout float best, inout float mat){
     if (hf(v, 64u) > 0.6) return;
     he = vec2(0.42 + 0.2 * hf(v, 62u), 0.42 + 0.2 * hf(v, 63u)); rr = 0.07;
   } else {
-    if (hf(v, 61u) > 0.28 || nearCorr(v)) return;      // pillars never block a hallway mouth
+    int f; holeTx(v, f);
+    if ((f & 32) == 0) return;                          // the JS decides where pillars stand (see pillC there)
     he = vec2(0.35 + 0.75 * hf(v, 62u), 0.35 + 0.75 * hf(v, 63u));
   }
   vec2 q = abs(p.xz - c) - he + rr;
@@ -593,6 +607,7 @@ vec3 ceilMat(vec3 p, float fw, float Hp, out float emis, out float halo){
 
 // ---------- shading of one ray ----------
 vec3 render(vec3 ro, vec3 rd, float pixAng){
+  float pitShade = 1.0, pitDeep = 1.0;
   float tF = (rd.y < -1e-4) ? -ro.y / rd.y : 1e5;
   float tMax = min(tF, 90.0);
   float t = 0.05, mat = 0.0, nearMat = 0.0; bool hit = false;
@@ -640,8 +655,37 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
   } else {
     t = tF; p = ro + rd * t; n = vec3(0, 1, 0);
     float fw = t * pixAng / max(abs(rd.y), 0.1);
-    Hz = zoneH(ivec2(floor(p.xz / C)) + uOrgC);
-    alb = floorMat(p, fw);
+    ivec2 cell = ivec2(floor(p.xz / C));
+    Hz = zoneH(cell + uOrgC);
+    // Holes in the floor are only drawn, not modelled: follow the ray down the shaft, then light that spot like
+    // the floor at the rim straight above it, dimmed with depth. No extra lighting or shadow code is needed.
+    int f; vec4 h = holeTx(cell + uOrgC, f);
+    vec2 q = p.xz - vec2(cell) * C;
+    vec3 tp = p;                                        // where the carpet texture is read
+    if (h.z > 0.0 && all(greaterThan(q, h.xy)) && all(lessThan(q, h.zw))) {
+      vec2 lo = h.xy, hi = h.zw;
+      if ((f & 16) != 0) {                              // four shafts with a 1 m beam each way to walk along
+        lo = mix(h.xy, vec2(4.5), step(vec2(4.0), q));
+        hi = mix(vec2(3.5), h.zw, step(vec2(4.0), q));
+      }
+      if (all(greaterThan(q, lo)) && all(lessThan(q, hi))) {
+        vec2 hc = vec2(cell) * C + 0.5 * (lo + hi), hh = 0.5 * (hi - lo);
+        vec2 rdx = vec2(abs(rd.x) < 1e-5 ? 1e-5 : rd.x, abs(rd.z) < 1e-5 ? 1e-5 : rd.z);
+        vec2 tw = (sign(rdx) * hh - (p.xz - hc)) / rdx;
+        float td = min(tw.x, tw.y);                     // always a side: the shaft has no bottom
+        vec3 w = p + rd * td;
+        float depth = -w.y;
+        float face = mix(0.30, 0.44, smoothstep(-0.02, 0.02, tw.x - tw.y));
+        pitShade = mix(1.0, face, smoothstep(0.0, 0.004 + 0.8 * t * pixAng, depth));   // about a pixel
+        float g = clamp(1.0 - depth / 6.5, 0.0, 1.0);
+        pitDeep = g * g * (0.35 + 0.65 * g);            // fades evenly to pure black
+        p.xz = clamp(w.xz, hc - hh + 0.03, hc + hh - 0.03);
+        // the sides carry the same carpet as the floor, mapped flat onto each face
+        tp = tw.x < tw.y ? vec3(w.y, 0.0, w.z) : vec3(w.x, 0.0, w.y);
+        fw = (t + td) * pixAng / max(abs(tw.x < tw.y ? rd.x : rd.z), 0.1);
+      }
+    }
+    alb = floorMat(tp, fw);
   }
   if (hit) {
     bool opening = (p.y < 2.7 || (Hz > 3.0 && p.y < ARCHTOP)) && (mat == 1.0 || mat == 7.0 || mat == 8.0);
@@ -677,12 +721,12 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
   float ao = ambOcc(p, n, Ha);
   vec3 lit = lighting(p, n, ao, ceilHit, Hz);
   if (ceilHit && p.y > 3.5) lit *= 0.86;
-  vec3 col = alb * lit;
+  vec3 col = alb * lit * pitShade;
   if (emis > 0.0) col = mix(col, vec3(1.0, 0.97, 0.86) * 5.5, emis);
   col += vec3(1.0, 0.95, 0.80) * halo * 0.35;
   float fog = 1.0 - exp(-t * 0.016);
   col = mix(col, fogc * 0.7 * mix(1.0, 0.2, darkAt(p.xz) * (1.0 - hallness(p))), fog);
-  return col;
+  return col * pitDeep;
 }
 
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
@@ -895,12 +939,14 @@ void main(){
     if (h < 0.85) return d !== Math.floor((h - 0.65) / 0.2 * 4);
     return true;
   }
+  // rare office blocks whose whole floor is a grid of shafts
+  function gridZone(zx, zz) { return hf(zx, zz, 161) < GRIDS && zoneType(zx, zz) < CORRR; }
   var zoneCache = new Map();
   function zoneInfo(zx, zz) {
     var k = (zx + 32768) * 65536 + (zz + 32768), e = zoneCache.get(k);
     if (e === undefined) {
       if (zoneCache.size > 60000) zoneCache.clear();
-      var arms = (wants(zx, zz, 0) || wants(zx + 1, zz, 2) ? 1 : 0) + (wants(zx, zz, 1) || wants(zx, zz + 1, 3) ? 2 : 0);
+      var arms = (wants(zx, zz, 0) || wants(zx + 1, zz, 2) ? 1 : 0) + (wants(zx, zz, 1) || wants(zx, zz + 1, 3) ? 2 : 0) + (gridZone(zx, zz) ? 4 : 0);
       e = { r: zoneType(zx, zz), arms: arms }; zoneCache.set(k, e);
     }
     return e;
@@ -920,16 +966,24 @@ void main(){
   function edgeP(o, li, si) {
     var r = hf(li, si, 11 + o);
     var zb = (li & 1) === 0;
-    var part = hf(li, (si + li) >> 1, 144 + o) < 0.5;
+    var za0 = o === 0 ? [li - 1, si] : [si, li - 1];
+    var busy = hf(Math.floor(za0[0] / 2), Math.floor(za0[1] / 2), 160) < BUSY;
+    var part = hf(li, (si + li) >> 1, 144 + o) < (busy ? 0.85 : 0.4);
     if (r < 0.26 && !zb && !part) return null;
     var ca = o === 0 ? [li - 1, si] : [si, li - 1], cb = o === 0 ? [li, si] : [si, li];
     var ra = zoneR(ca[0], ca[1]), rb = zoneR(cb[0], cb[1]);
     var hall = Math.max(ra, rb) >= HALLR;
     var ca_c = isCorr(ra), cb_c = isCorr(rb);
+    var za = [Math.floor(ca[0] / 2), Math.floor(ca[1] / 2)], zc_ = [Math.floor(cb[0] / 2), Math.floor(cb[1] / 2)];
+    var grid = gridZone(za[0], za[1]) || gridZone(zc_[0], zc_[1]);
+    if (grid && !hall) {
+      if ((za[0] === zc_[0] && za[1] === zc_[1]) || ca_c || cb_c || hf(li, si, 162 + o) >= 0.18) return null;
+    }
     if ((ca_c || cb_c) && !hall) return null;
     var perim = zb && hall;
+    if (grid && !hall) { r = 0.9; part = true; }
     if (r < 0.26 && !perim && (hall || !part)) return null;
-    if (!hall && !part && r < 0.62) return null;
+    if (!hall && !part && r < (busy ? 0.15 : 0.62)) return null;
     if (hall && !perim && hf(li, si, 79) < 0.45) return null;
     if (!perim && (li & 1) === 1) {
       var zp = li >> 1, za = si >> 1, lo = (si & 1) === 0;
@@ -938,7 +992,7 @@ void main(){
       if (isCorr(zoneInfo(nzx, nzz).r) && armOpen(zlx, zlz, 1 - o)) return null;
     }
     var s = hf(li, si, 21 + o), l = hf(li, si, 31 + o);
-    var u0, u1, uc = -1, w = 0, wt = WT;
+    var u0, u1, uc = -1, w = 0, wt = WT, low = false;
     if (perim) {
       var pr = hf(li, si, 110 + o);
       u0 = 0; u1 = C;
@@ -957,7 +1011,7 @@ void main(){
       u0 = 0; u1 = C;
       if (r < 0.55) { uc = (0.4 + 0.2 * hf(li, si, 41 + o)) * C; w = 1.2 + 1.2 * hf(li, si, 51 + o); }
       else if (r < 0.68) { uc = (0.3 + 0.4 * hf(li, si, 41 + o)) * C; w = 0.6 + 0.3 * hf(li, si, 51 + o); }
-      else if (r < 0.84) { u1 = (0.55 + 0.15 * l) * C; if (s > 0.5) { u0 = C - u1; u1 = C; } }
+      else if (r < 0.84) { u1 = (0.55 + 0.15 * l) * C; if (s > 0.5) { u0 = C - u1; u1 = C; } low = true; }
     }
     else if (!hall) { u1 = (0.25 + 0.3 * l) * C; u0 = 0; if (s > 0.5) { u0 = C - u1; u1 = C; } }
     else if (r < 0.46) { u0 = s * 0.4 * C; u1 = Math.min(u0 + (0.3 + 0.4 * l) * C, C); }
@@ -967,8 +1021,9 @@ void main(){
     else { u0 = 0; u1 = C; }
     if (u0 < 0.7) u0 = 0;
     if (u1 > C - 0.7) u1 = C;
-    return { u0: u0, u1: u1, uc: uc, w: w, wt: wt };
+    return { u0: u0, u1: u1, uc: uc, w: w, wt: wt, low: low };
   }
+  var BUSY = 0.65;
   var edgeCache = new Map(), pillCache = new Map();
   function edgeC(o, li, si) {
     var k = (((li + 32768) * 65536 + (si + 32768)) * 2) + o, e = edgeCache.get(k);
@@ -983,14 +1038,63 @@ void main(){
       if ((vx & 1) === 1 && (vz & 1) === 1 && zoneR(vx - 1, vz - 1) >= HALLR) {
         if (hf(vx, vz, 64) > 0.6) e = null;
         else { hx = 0.42 + 0.2 * hf(vx, vz, 62); hz = 0.42 + 0.2 * hf(vx, vz, 63); rr = 0.07; e = { hx: hx, hz: hz, rr: rr }; }
-      } else if (hf(vx, vz, 61) > 0.28 || nearCorr(vx, vz)) e = null;
+      } else if (hf(vx, vz, 61) > (hf(Math.floor(vx / 2), Math.floor(vz / 2), 160) < BUSY ? 0.55 : 0.2) || nearCorr(vx, vz) || nearHole(vx, vz)) e = null;
       else e = { hx: 0.35 + 0.75 * hf(vx, vz, 62), hz: 0.35 + 0.75 * hf(vx, vz, 63), rr: 0 };
       pillCache.set(k, e);
     }
     return e;
   }
+  // ---------- holes in office floors: decided here only, the shader reads them from a table ----------
+  var HOLES = 0.025, GRIDS = 0.03;   // share of office cells with one hole, and of office blocks that are a grid
+  function solidWall(o, li, si) { var e = edgeC(o, li, si); return !!e && !e.low && e.uc < 0 && e.u0 === 0 && e.u1 === C; }
+  function makeHole(cx, cz) {
+    if (!(zoneR(cx, cz) < CORRR)) return null;
+    var zx = Math.floor(cx / 2), zz = Math.floor(cz / 2);
+    if (gridZone(zx, zz)) {
+      // shafts run nearly to the block's edge; where the neighbour is not an office, leave room to walk in from its doorways
+      function ledge(dx, dz) { return zoneInfo(zx + dx, zz + dz).r < CORRR ? 0.5 : 1.0; }
+      var east = cx - zx * 2 === 1, south = cz - zz * 2 === 1;
+      return { x0: east ? 0.5 : ledge(-1, 0), x1: east ? C - ledge(1, 0) : C - 0.5,
+               z0: south ? 0.5 : ledge(0, -1), z1: south ? C - ledge(0, 1) : C - 0.5, grid: true };
+    }
+    if (hf(cx, cz, 150) >= HOLES) return null;
+    var wall = [solidWall(0, cx, cz), solidWall(0, cx + 1, cz), solidWall(1, cz, cx), solidWall(1, cz + 1, cx)];   // -x +x -z +z
+    function span(lowWall, highWall, salt) {
+      var k = hf(cx, cz, salt), size = 1.2 + 4.2 * k * k, at = hf(cx, cz, salt + 1), M = 1.3;
+      if (lowWall && (at < 0.5 || !highWall) && at < 0.8) return [WT, WT + size];          // up against a wall
+      if (highWall && at < 0.8) return [C - WT - size, C - WT];
+      var a = M + at * Math.max(C - 2 * M - size, 0);
+      return [a, a + size];
+    }
+    var X = span(wall[0], wall[1], 151), Z = span(wall[2], wall[3], 153);
+    return { x0: X[0], x1: X[1], z0: Z[0], z1: Z[1], grid: false };
+  }
+  var holeCache = new Map();
+  function holeAt(cx, cz) {
+    var k = (cx + 32768) * 65536 + (cz + 32768), e = holeCache.get(k);
+    if (e === undefined) { if (holeCache.size > 90000) holeCache.clear(); e = makeHole(cx, cz); holeCache.set(k, e); }
+    return e;
+  }
+  window.__holeAt = holeAt;
+  function nearHole(vx, vz) {
+    for (var i = 0; i < 4; i++) {
+      var cx = vx - (i & 1), cz = vz - (i >> 1);
+      if (gridZone(Math.floor(cx / 2), Math.floor(cz / 2)) || holeAt(cx, cz)) return true;
+    }
+    return false;
+  }
+  function holeDist(x, z, cx, cz) {      // distance to the open shafts and half walls of one cell
+    var h = holeAt(cx, cz), best = 1e9;
+    if (!h) return best;
+    var qx = x - cx * C, qz = z - cz * C;
+    function box(x0, x1, z0, z1) { best = Math.min(best, sdb(qx - (x0 + x1) / 2, qz - (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2)); }
+    if (h.grid) { box(h.x0, 3.5, h.z0, 3.5); box(4.5, h.x1, h.z0, 3.5); box(h.x0, 3.5, 4.5, h.z1); box(4.5, h.x1, 4.5, h.z1); return best; }
+    box(h.x0, h.x1, h.z0, h.z1);
+    return best;
+  }
   function solidDist(x, z) {
     var best = 1e9, ix = Math.floor(x / C), iz = Math.floor(z / C), o, a, b;
+    for (a = -1; a <= 1; a++) for (b = -1; b <= 1; b++) best = Math.min(best, holeDist(x, z, ix + a, iz + b));
     for (o = 0; o < 2; o++) {
       for (a = -1; a <= 2; a++) for (b = -1; b <= 1; b++) {
         var li = (o === 0 ? ix : iz) + a, si = (o === 0 ? iz : ix) + b;
@@ -1163,7 +1267,7 @@ void main(){
   } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
   gl.useProgram(prog);
   var U = {};
-  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
   gl.bindVertexArray(gl.createVertexArray());
   var P = {};
   ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
@@ -1241,6 +1345,12 @@ void main(){
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.activeTexture(gl.TEXTURE0);
+  var holeTex = gl.createTexture(), holeData = new Float32Array(256 * 256 * 4);
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, holeTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.activeTexture(gl.TEXTURE0);
   function updateZones() {
     var bx = Math.floor(st.x / (C * 16)) * 8 - 60, bz = Math.floor(st.z / (C * 16)) * 8 - 60;
     if (bx === zoneBase[0] && bz === zoneBase[1]) return;
@@ -1252,6 +1362,17 @@ void main(){
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, zoneTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 128, 128, 0, gl.RG, gl.FLOAT, zoneData);
+    holeData.fill(0);
+    for (var cz = 0; cz < 256; cz++) for (var cx = 0; cx < 256; cx++) {
+      var h = holeAt(bx * 2 + cx, bz * 2 + cz), t = (cz * 256 + cx) * 4;
+      var vx = bx * 2 + cx, vz = bz * 2 + cz;
+      var post = !((vx & 1) === 1 && (vz & 1) === 1 && zoneR(vx - 1, vz - 1) >= HALLR) && pillC(vx, vz) ? 32 : 0;
+      holeData[t] = 16 * (post + (h ? (h.grid ? 16 : 0) : 0)) + (h ? h.x0 : 0);
+      if (h) { holeData[t + 1] = h.z0; holeData[t + 2] = h.x1; holeData[t + 3] = h.z1; }
+    }
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, holeTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 256, 0, gl.RGBA, gl.FLOAT, holeData);
     gl.activeTexture(gl.TEXTURE0);
   }
 
@@ -1326,6 +1447,7 @@ void main(){
     gl.uniform1ui(U.uSeed, seedH);
     updateZones();
     gl.uniform1i(U.uZones, 3);
+    gl.uniform1i(U.uHoles, 4);
     gl.uniform2i(U.uZoneBase, zoneBase[0], zoneBase[1]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (vhsOn) updateOsd(Math.max(0, Math.floor((now - t0) / 1000)));
