@@ -77,6 +77,7 @@ const float LOZ   = 1.2;
 const float OFFH  = 2.75;   // office ceiling
 const float HALLR = 0.62;   // zones (2x2 wall cells) above this value are tall halls
 const float CORRR = 0.42;   // zones from here up to HALLR are narrow hallways
+const float ARCHTOP = 4.2;   // the widest round arch peaks at 4.1 m; its underside must be shaded as one piece
 const float CHW   = 1.2;    // hallway half width
 
 // ---------- hashing (twin lives in the JS for collision) ----------
@@ -277,6 +278,8 @@ vec3 calcN(vec3 p){
 
 // set per pixel for the underside of an opening in a tall wall (0 elsewhere)
 float gSoffit = 0.0, gSoffitVis = 0.0;
+// false on office surfaces: hall lamps reach them only past walls, so their shadows are never softened away
+bool gSkim = true;
 
 // ---------- lights ----------
 // 0 = lit, 1 = a dead patch of the building: broad blobs, roughly 12 m across, fixed to the map
@@ -422,7 +425,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
     }
   }
   float vis = clamp(res, 0.0, 1.0); vis = vis * vis * (3.0 - 2.0 * vis);
-  if (tall && !isCeil) {   // light skimming a wall grazes the wall itself, and the few march steps along it quantise into stair-step bands: fade to unshadowed there
+  if (tall && !isCeil && gSkim) {   // light skimming a wall grazes the wall itself, and the few march steps along it quantise into stair-step bands: fade to unshadowed there
     float gz = dot(n, l);
     vis = mix(vis, 1.0, (1.0 - smoothstep(0.0, 0.45, gz)) * smoothstep(-0.12, 0.0, gz));
   }
@@ -623,7 +626,7 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     alb = floorMat(p, fw);
   }
   if (hit) {
-    bool opening = (p.y < 2.7 || (Hz > 3.0 && p.y < 3.5)) && (mat == 1.0 || mat == 7.0 || mat == 8.0);
+    bool opening = (p.y < 2.7 || (Hz > 3.0 && p.y < ARCHTOP)) && (mat == 1.0 || mat == 7.0 || mat == 8.0);
     // a real arch only tilts along its own wall; a normal leaning in x, y and z at once is an inside corner, which must still be snapped
     bool arch = opening && n.y < -0.02 && min(abs(n.x), abs(n.z)) < 0.05;
     if (!arch) {
@@ -632,7 +635,7 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     }
   }
   gSoffit = 0.0;
-  if (hit && n.y < -0.02 && p.y < 3.5) {
+  if (hit && n.y < -0.02 && p.y < ARCHTOP) {
     gSoffit = smoothstep(0.0, 1.0, -n.y);
     gSoffitVis = 0.0;
     if (mat == 1.0 || mat == 7.0 || mat == 8.0) {
@@ -649,6 +652,10 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     vec2 side = mat == 7.0 ? vec2(0.5, 0.0) : vec2(0.0, 0.5);
     if (p.y < OFFH && (isCorr(zoneR(ivec2(floor((p.xz + side) / C)) + uOrgC)) || isCorr(zoneR(ivec2(floor((p.xz - side) / C)) + uOrgC)))) Ha = OFFH;
   }
+  // the sides of openings keep the softening, so no seam appears where their two zones meet
+  bool reveal = (mat == 7.0 && abs(n.x) < 0.7) || (mat == 8.0 && abs(n.z) < 0.7);   // arch undersides included
+  gSkim = reveal || zoneR(ivec2(floor((p.xz + n.xz * 0.3) / C)) + uOrgC) >= CORRR;
+  if (!hit) gSkim = zoneR(ivec2(floor(p.xz / C)) + uOrgC) >= CORRR;
   float ao = ambOcc(p, n, Ha);
   vec3 lit = lighting(p, n, ao, ceilHit, Hz);
   if (ceilHit && p.y > 3.5) lit *= 0.86;
