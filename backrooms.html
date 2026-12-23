@@ -642,7 +642,14 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
       if (mouth) ceilHit = true; else gSoffitVis = 0.3;
     }
   }
-  float ao = ambOcc(p, n, Hz);
+  // The side of a hallway doorway (the thickness of a hall's wall) sits under the hallway-height lintel all the way through.
+  // Corner shading must use that height on both halves, or a seam shows where the hall's zone meets the hallway's.
+  float Ha = Hz;
+  if (hit && ((mat == 7.0 && abs(n.z) > 0.7) || (mat == 8.0 && abs(n.x) > 0.7))) {
+    vec2 side = mat == 7.0 ? vec2(0.5, 0.0) : vec2(0.0, 0.5);
+    if (p.y < OFFH && (isCorr(zoneR(ivec2(floor((p.xz + side) / C)) + uOrgC)) || isCorr(zoneR(ivec2(floor((p.xz - side) / C)) + uOrgC)))) Ha = OFFH;
+  }
+  float ao = ambOcc(p, n, Ha);
   vec3 lit = lighting(p, n, ao, ceilHit, Hz);
   if (ceilHit && p.y > 3.5) lit *= 0.86;
   vec3 col = alb * lit;
