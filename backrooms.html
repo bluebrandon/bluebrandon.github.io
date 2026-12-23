@@ -398,6 +398,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
     // office samples are spread evenly along the ray, so they move smoothly from pixel to pixel: no rings, no grain
     if (!tall) t = mix(0.1, max(dl - 0.15, 0.1), float(k) / 11.0);
     float h = scene(so + sl * t, m);
+    if (tall && h < 0.0) { res = 0.0; break; }   // inside a wall: fully shadowed (the estimate below squares h and lost the sign)
     float hs = h;
     if (tall) {   // when the nearest surface is the one we stand on, the ray is only skimming it: that is no occluder, and counting it made the shadow step with the sample spacing
       float own = dot(so + sl * t - p, n);
