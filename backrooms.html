@@ -48,7 +48,7 @@ body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); ove
 
 <canvas id="stage" aria-label="Endless yellow office rooms rendered in real time"></canvas>
 <div id="ctl"><button id="vhs" class="pill" type="button" aria-pressed="true">VHS</button><button id="crt" class="pill" type="button" aria-pressed="false">CRT</button><button id="mode" class="pill" type="button">Auto-wander</button></div>
-<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>hold click to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
+<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>click to capture the mouse (Esc releases) or hold to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
 <div id="err"></div>
 
 <script id="fs" type="x-shader/x-fragment">#version 300 es
@@ -62,6 +62,7 @@ uniform vec3  uPos;      // camera, local to origin
 uniform vec2  uAng;      // yaw, pitch
 uniform ivec2 uOrgC;     // origin in wall cells (multiple of 6)
 uniform ivec2 uOrgL;     // origin in light cells
+uniform float uFade;     // 0..1 black-out while falling to another part of the map
 uniform ivec2 uOrgT;     // origin in ceiling tiles
 uniform int   uDebug;
 uniform uint  uSeed;     // scrambled map seed
@@ -69,6 +70,7 @@ uniform uint  uSeed;     // scrambled map seed
 const float C     = 8.0;    // wall grid cell, metres
 const float WT    = 0.16;   // wall half thickness
 const float HWH   = 1.05;   // office half wall height
+const float MAXRISE = 0.66; // tallest raised area
 const float BUSY  = 0.65;   // share of office blocks that are densely walled
 const float TILE  = 0.8;    // ceiling tile
 const float LX    = 3.2;    // fixture spacing
@@ -109,7 +111,8 @@ float heightR(float r){ return r < HALLR ? OFFH : 4.8 + 1.7 * (r - HALLR) / (1.0
 float zoneH(ivec2 cell){ return heightR(zoneR(cell)); }
 bool isCorr(float r){ return r >= CORRR && r < HALLR; }
 bool gridZone(ivec2 zn){ return (int(zoneTx(zn).g) & 4) != 0; }
-vec4 holeTx(ivec2 cell, out int flags){          // flags: bit 4 = grid of four, bit 5 = a pillar stands at this cell's min corner
+vec4 holeTx(ivec2 cell, out int flags){          // flags: bit 4 = grid of four, bit 5 = pillar at this cell's min corner,
+// bit 6 = raised or sunken area (7 ramp not steps, 8-9 side you enter from, 10 sunken)
   vec4 h = texelFetch(uHoles, clamp(cell - 2 * uZoneBase, ivec2(0), ivec2(255)), 0);
   flags = int(floor(h.x / 16.0)); h.x -= 16.0 * float(flags);
   return h;
@@ -363,6 +366,7 @@ vec4 fixtureC(ivec2 id){
 }
 ivec2 latticeAt(vec2 q){ return ivec2(floor((q - 8.0) / CS + 0.5)) + (uOrgC / 2) * 5; }
 
+float gFloor = 0.0;   // height of the floor under the point being shaded (not 0 in a sunken area)
 float ambOcc(vec3 p, vec3 n, float Hz){
   vec3 occ = vec3(0.0); float sca = 1.0;            // walls, floor, ceiling
   for (int i = 0; i < 5; i++) {
@@ -375,7 +379,7 @@ float ambOcc(vec3 p, vec3 n, float Hz){
     // the ceiling only occludes surfaces that can see it; counting it for floors made the carpet jump at every ceiling-height border
     float dCeil = (n.y > 0.5) ? 1e5 : Hz - (p.y + n.y * h);
     // taking the min of all three left diagonal creases (diamonds) where they met
-    occ += max(h - vec3(d, p.y + n.y * h, dCeil), 0.0) * sca; sca *= 0.62;
+    occ += max(h - vec3(d, p.y - gFloor + n.y * h, dCeil), 0.0) * sca; sca *= 0.62;
   }
   vec3 a = clamp(1.0 - 0.55 * occ, 0.0, 1.0);
   return a.x * a.y * a.z;
@@ -594,10 +598,9 @@ vec3 ceilMat(vec3 p, float fw, float Hp, out float emis, out float halo){
   tile *= mix(0.88, 1.0, shade);
   col = mix(tile, vec3(0.86, 0.83, 0.68), line);
   if (same) {
-    vec2 d = abs(p.xz - fx.xz) - vec2(0.8, 0.2);
-    vec2 q = p.xz - fx.xz;
-    float inside = cov(q.x, 0.8, gFoot.x) * cov(q.y, 0.2, gFoot.z);
-    float frame = cov(q.x, 0.83, gFoot.x) * cov(q.y, 0.23, gFoot.z);
+    vec2 q = p.xz - fx.xz;                        // a troffer filling two ceiling tiles: 1.6 m by 0.8 m, on the tile grid
+    float inside = cov(q.x, 0.77, gFoot.x) * cov(q.y, 0.37, gFoot.z);
+    float frame = cov(q.x, 0.8, gFoot.x) * cov(q.y, 0.4, gFoot.z);
     col = mix(col, vec3(0.55, 0.55, 0.50), frame);
     col = mix(col, mix(vec3(0.45, 0.45, 0.40), vec3(1.0, 0.97, 0.86), glow(fx.w)), inside);
     emis = inside * glow(fx.w);
@@ -606,12 +609,118 @@ vec3 ceilMat(vec3 p, float fw, float Hp, out float emis, out float halo){
 }
 
 // ---------- shading of one ray ----------
+// Raised and sunken areas are not part of the distance field: each is a few boxes (or a wedge), hit-tested directly.
+// Work in (u, y, v): u runs inward from the side you walk in on, v across it.
+void solidHit(vec3 o, vec3 d, vec3 lo, vec3 hi, float slope, vec2 mitre, float wid, inout float best, inout vec3 bn, inout float drop){
+  vec3 ta = (lo - o) / d, tb = (hi - o) / d, tn3 = min(ta, tb), tx3 = max(ta, tb);
+  float tn = max(max(tn3.x, tn3.y), tn3.z), tx = min(min(tx3.x, tx3.y), tx3.z);
+  vec3 nn = tn == tn3.y ? vec3(0.0, -sign(d.y), 0.0) : (tn == tn3.x ? vec3(-sign(d.x), 0.0, 0.0) : vec3(0.0, 0.0, -sign(d.z)));
+  if (slope != 0.0) {                              // ramp: also stay under the line y = slope * u
+    float den = d.y - slope * d.x, num = slope * o.x - o.y;
+    if (abs(den) < 1e-6) { if (num < 0.0) return; }
+    else if (den > 0.0) tx = min(tx, num / den);
+    else if (num / den > tn) { tn = num / den; nn = normalize(vec3(-slope, 1.0, 0.0)); }
+  }
+  // where two flights meet on a corner of a platform each stops at the diagonal: keep only u <= v (or u <= wid - v)
+  for (int i = 0; i < 2; i++) {
+    float on = i == 0 ? mitre.x : mitre.y;
+    if (on == 0.0) continue;
+    float dir = i == 0 ? -1.0 : 1.0;
+    float at = o.x + dir * o.z - (i == 0 ? 0.0 : wid), den = d.x + dir * d.z;
+    if (abs(den) < 1e-6) { if (at > 0.0) return; }
+    else if (den > 0.0) tx = min(tx, -at / den);
+    else if (-at / den > tn) return;                 // coming in across the diagonal: the other flight is hit first
+  }
+  if (tn > tx || tn < 0.0 || tn >= best) return;
+  best = tn; bn = nn;
+  drop = (slope != 0.0 ? slope * (o.x + d.x * tn) : hi.y) - (o.y + d.y * tn);   // how far below the top edge
+}
+bool levelHit(vec3 ro, vec3 rd, ivec2 cell, vec4 h, int f, float tWall, inout float tHit, out vec3 nw, out float base){
+  // second half of the table: height (negative = sunken), length of a way in, its width (0 = the whole side),
+  // and a packed number: 2 * (sides with a way in: bits 0-3 = -x, +x, -z, +z; bit 4 = ramps) + position along the side
+  vec4 s4 = texelFetch(uHoles, clamp(cell + uOrgC - 2 * uZoneBase, ivec2(0), ivec2(255)) + ivec2(256, 0), 0);
+  float T = s4.x, L = s4.y, sw = s4.z; bool sunk = T < 0.0;
+  int code = int(floor(s4.w / 2.0)), sides = code & 15; bool ramp = (code & 16) != 0;
+  float where = s4.w - 2.0 * float(code);
+  vec3 o = ro - vec3(float(cell.x) * C, 0.0, float(cell.y) * C), d = rd;     // cell-local
+  if (abs(d.x) < 1e-5) d.x = 1e-5;
+  if (abs(d.z) < 1e-5) d.z = 1e-5;
+  int steps = ramp ? 1 : int(clamp(floor(abs(T) / 0.15 + 0.5), 1.0, 5.0));
+  float tread = L / float(steps), drop = 0.0;
+  base = min(T, 0.0);
+  float best = 1e5; vec3 bn = vec3(0.0, 1.0, 0.0);
+  if (sunk) {
+    float t0 = -o.y / d.y;                         // only rays that go in through the opening
+    vec3 q = o + d * t0;
+    if (t0 > tWall || q.x < h.x || q.x > h.z || q.z < h.y || q.z > h.w) return false;
+    vec3 tb = max((vec3(h.x, base, h.y) - o) / d, (vec3(h.z, 0.0, h.w) - o) / d);
+    best = min(min(tb.x, tb.y), tb.z);             // the bottom or an inside face
+    bn = best == tb.y ? vec3(0.0, 1.0, 0.0) : (best == tb.x ? vec3(-sign(d.x), 0.0, 0.0) : vec3(0.0, 0.0, -sign(d.z)));
+  } else {
+    // the platform itself: pulled in on every side that has a way up
+    vec3 lo = vec3(h.x + ((sides & 1) != 0 ? L : 0.0), 0.0, h.y + ((sides & 4) != 0 ? L : 0.0));
+    vec3 hi = vec3(h.z - ((sides & 2) != 0 ? L : 0.0), T, h.w - ((sides & 8) != 0 ? L : 0.0));
+    solidHit(o, d, lo, hi, 0.0, vec2(0.0), 0.0, best, bn, drop);
+  }
+  // one loop over every tread of every side (its length is only known at run time, so the compiler keeps it a loop)
+  for (int k = 0; k < 4 * steps; k++) {
+    int side = k / steps, step_ = k - side * steps;
+    if ((sides & (1 << side)) == 0) continue;
+    bool ax = side < 2; float sg = (side & 1) == 0 ? 1.0 : -1.0;
+    float edge0 = side == 0 ? h.x : (side == 1 ? h.z : (side == 2 ? h.y : h.w));
+    float v0 = ax ? h.y : h.x, v1 = ax ? h.w : h.z;
+    // keep clear of the flights round the corners
+    bool near0 = (sides & (ax ? 4 : 1)) != 0, near1 = (sides & (ax ? 8 : 2)) != 0;
+    // full-width flights run right into the corner and wrap round it; narrow ones stay apart
+    float m0 = near0 && sw > 0.0 ? L : 0.0, m1 = near1 && sw > 0.0 ? L : 0.0;
+    vec2 mitre = sw > 0.0 || sunk ? vec2(0.0) : vec2(near0 ? 1.0 : 0.0, near1 ? 1.0 : 0.0);
+    float room = v1 - v0 - m0 - m1, wide = sw > 0.0 ? min(sw, room) : room;
+    float va = m0 + (room - wide) * where;
+    vec3 so = vec3(sg * ((ax ? o.x : o.z) - edge0), o.y, (ax ? o.z : o.x) - v0);
+    vec3 sd = vec3(sg * (ax ? d.x : d.z), d.y, ax ? d.z : d.x);
+    float was = best; vec3 sn = vec3(0.0);
+    solidHit(so, sd, vec3(float(step_) * tread, base, va), vec3(float(step_ + 1) * tread, ramp ? max(T, 0.0) : T * float(step_ + 1) / float(steps + 1), va + wide),
+             ramp ? T / L : 0.0, mitre, v1 - v0, best, sn, drop);
+    if (best < was) bn = ax ? vec3(sg * sn.x, sn.y, sn.z) : vec3(sn.z, sn.y, sg * sn.x);
+  }
+  if (best >= 1e5 || (!sunk && best >= min(tWall, tHit))) return false;
+  tHit = best; nw = bn;
+  return true;
+}
 vec3 render(vec3 ro, vec3 rd, float pixAng){
+  if (ro.y > 2.4) {
+    float Hc = zoneH(ivec2(floor(ro.xz / C)) + uOrgC);
+    // Falling in from nowhere. The ceiling has no back: from above you look straight through it into the room,
+    // with nothing but void round it, the way it goes when you clip through a level.
+    if (ro.y > Hc) {
+      if (rd.y > -0.03) return vec3(0.0);
+      ro += rd * ((ro.y - Hc + 0.02) / -rd.y);
+    }
+  }
+  gFloor = 0.0;
   float pitShade = 1.0, pitDeep = 1.0;
+  // Below floor level the camera is falling down a shaft. Rays that leave through the opening carry on into the
+  // room from there; all the others hit a side of the shaft (or nothing: it has no bottom).
+  float deep = max(-ro.y, 0.0);
+  bool inShaft = false; vec2 sc = vec2(0.0), sh = vec2(1.0), sw2 = vec2(1e5);
+  if (ro.y < 0.0) {
+    ivec2 cell = ivec2(floor(ro.xz / C));
+    int f; vec4 h = holeTx(cell + uOrgC, f);
+    vec2 q = ro.xz - vec2(cell) * C, lo = h.xy, hi = h.zw;
+    if ((f & 16) != 0) { lo = mix(h.xy, vec2(4.5), step(vec2(4.0), q)); hi = mix(vec2(3.5), h.zw, step(vec2(4.0), q)); }
+    sc = vec2(cell) * C + 0.5 * (lo + hi); sh = 0.5 * (hi - lo);
+    vec2 rdx = vec2(abs(rd.x) < 1e-5 ? 1e-5 : rd.x, abs(rd.z) < 1e-5 ? 1e-5 : rd.z);
+    sw2 = (sign(rdx) * sh - (ro.xz - sc)) / rdx;
+    float out_ = rd.y > 1e-4 ? -ro.y / rd.y : 1e5;
+    if (out_ < min(sw2.x, sw2.y)) { ro += rd * out_; ro.y = 0.001; }
+    else inShaft = true;
+  }
   float tF = (rd.y < -1e-4) ? -ro.y / rd.y : 1e5;
+  if (inShaft) { tF = min(sw2.x, sw2.y); if (tF > 40.0 || ro.y + rd.y * tF < -deep - 30.0) return vec3(0.0); }
   float tMax = min(tF, 90.0);
   float t = 0.05, mat = 0.0, nearMat = 0.0; bool hit = false;
   for (int i = 0; i < 220; i++) {
+    if (inShaft) break;
     vec3 p = ro + rd * t;
     float m; float dW = scene(p, m);
     ivec2 cell = ivec2(floor(p.xz / C));
@@ -632,11 +741,37 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
   }
   // A ray skimming along a wall can run out of steps just short of it. It is right against that surface,
   // so draw the surface: leaving it as a miss let the haze show through as see-through slits.
-  if (!hit && t < tMax - 0.01) { hit = true; mat = nearMat; }
+  if (!hit && !inShaft && t < tMax - 0.01) { hit = true; mat = nearMat; }
+  // walk the cells along the low part of the ray, looking for a raised or sunken area
+  bool lvl = false; float lt = 1e5, lbase = 0.0; vec3 ln = vec3(0.0, 1.0, 0.0); ivec2 lcell = ivec2(0);
+  if (rd.y < -1e-4 && !inShaft) {
+    float tWall = hit ? t : 1e5, tEnd = min(tWall, tF), tc = max((ro.y - MAXRISE) / -rd.y, 0.0);
+    for (int i = 0; i < 7 && tc <= tEnd && tc < 60.0; i++) {
+      ivec2 cell = ivec2(floor((ro.xz + rd.xz * (tc + 0.001)) / C));
+      int f; vec4 h = holeTx(cell + uOrgC, f);
+      if ((f & 64) != 0 && levelHit(ro, rd, cell, h, f, tWall, lt, ln, lbase)) { lvl = true; lcell = cell; break; }
+      float tx = abs(rd.x) > 1e-5 ? ((float(cell.x) + step(0.0, rd.x)) * C - ro.x) / rd.x : 1e5;
+      float tz = abs(rd.z) > 1e-5 ? ((float(cell.y) + step(0.0, rd.z)) * C - ro.z) / rd.z : 1e5;
+      tc = max(min(tx, tz), tc) + 0.002;
+    }
+  }
+  if (lvl) hit = false;
   vec3 fogc = vec3(0.30, 0.26, 0.11);
-  if (!hit && tF > 89.0) return fogc;
+  if (!hit && !lvl && tF > 89.0) return fogc;
   vec3 p, n; vec3 alb; bool ceilHit = false; float emis = 0.0, halo = 0.0, Hz;
-  if (hit) {
+  if (lvl) {
+    t = lt; p = ro + rd * t; n = ln; gFloor = lbase;
+    Hz = zoneH(lcell + uOrgC);
+    float fw = t * pixAng / max(abs(dot(n, rd)), 0.15);
+    vec3 tp = abs(n.y) > 0.5 ? p : (abs(n.x) > abs(n.z) ? vec3(p.y, 0.0, p.z) : vec3(p.x, 0.0, p.y));
+    alb = floorMat(tp, fw);                           // carpeted all over
+    if (abs(n.y) < 0.5) {                             // upright faces a shade darker, so steps and drops still read
+      float seen = smoothstep(0.03, 0.15, abs(dot(n, rd)));   // ...but seen edge-on they are under a pixel wide and
+      alb *= mix(1.0, 0.78, seen);                    // show as a dotted line, so there they shade like the floor
+      n = normalize(mix(vec3(0.0, 1.0, 0.0), n, seen));
+    } else if (n.y < 0.999) alb *= 0.9;                // so is a slope
+    alb *= 1.0 - 0.28 * max(-p.y, 0.0);               // and the lower you go, so steps down show from above
+  } else if (hit) {
     p = ro + rd * t; n = calcN(p);
     float fw = t * pixAng / max(abs(dot(n, rd)), 0.15);
     Hz = zoneH(ivec2(floor((p.xz + n.xz * 0.15) / C)) + uOrgC);
@@ -662,7 +797,17 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     int f; vec4 h = holeTx(cell + uOrgC, f);
     vec2 q = p.xz - vec2(cell) * C;
     vec3 tp = p;                                        // where the carpet texture is read
-    if (h.z > 0.0 && all(greaterThan(q, h.xy)) && all(lessThan(q, h.zw))) {
+    if (inShaft) {                                      // a side of the shaft you are falling down
+      cell = ivec2(floor(sc / C)); Hz = zoneH(cell + uOrgC);
+      vec3 w = p;
+      float face = mix(0.30, 0.44, smoothstep(-0.02, 0.02, sw2.x - sw2.y));
+      pitShade = mix(1.0, face, smoothstep(0.0, 0.004 + 0.8 * t * pixAng, -w.y));
+      float g = clamp(1.0 - max(-w.y - 0.75 * deep, 0.0) / 6.5, 0.0, 1.0);
+      pitDeep = g * g * (0.35 + 0.65 * g);
+      p = vec3(clamp(w.x, sc.x - sh.x + 0.03, sc.x + sh.x - 0.03), 0.0, clamp(w.z, sc.y - sh.y + 0.03, sc.y + sh.y - 0.03));
+      tp = sw2.x < sw2.y ? vec3(w.y, 0.0, w.z) : vec3(w.x, 0.0, w.y);
+      fw = t * pixAng / max(abs(sw2.x < sw2.y ? rd.x : rd.z), 0.1);
+    } else if ((f & 64) == 0 && h.z > 0.0 && all(greaterThan(q, h.xy)) && all(lessThan(q, h.zw))) {
       vec2 lo = h.xy, hi = h.zw;
       if ((f & 16) != 0) {                              // four shafts with a 1 m beam each way to walk along
         lo = mix(h.xy, vec2(4.5), step(vec2(4.0), q));
@@ -750,7 +895,7 @@ void main(){
   float vg = 1.0 - 0.55 * dot(uv * vec2(0.8, 1.0), uv * vec2(0.8, 1.0));
   col *= clamp(vg, 0.0, 1.0);
   col += (hf(ivec2(gl_FragCoord.xy), uint(uTime * 30.0) & 255u) - 0.5) / 120.0;
-  fragColor = vec4(col, 1.0);
+  fragColor = vec4(col * (1.0 - uFade), 1.0);
 }
 </script>
 
@@ -1045,6 +1190,8 @@ void main(){
     return e;
   }
   // ---------- holes in office floors: decided here only, the shader reads them from a table ----------
+  // shares of office cells with a raised or sunken area: beside a solid wall, and out in the open
+  var LEVELS_WALLED = 0.1, LEVELS_OPEN = 0.016;
   var HOLES = 0.025, GRIDS = 0.03;   // share of office cells with one hole, and of office blocks that are a grid
   function solidWall(o, li, si) { var e = edgeC(o, li, si); return !!e && !e.low && e.uc < 0 && e.u0 === 0 && e.u1 === C; }
   function makeHole(cx, cz) {
@@ -1057,7 +1204,7 @@ void main(){
       return { x0: east ? 0.5 : ledge(-1, 0), x1: east ? C - ledge(1, 0) : C - 0.5,
                z0: south ? 0.5 : ledge(0, -1), z1: south ? C - ledge(0, 1) : C - 0.5, grid: true };
     }
-    if (hf(cx, cz, 150) >= HOLES) return null;
+    if (hf(cx, cz, 150) >= HOLES) return makeLevel(cx, cz);
     var wall = [solidWall(0, cx, cz), solidWall(0, cx + 1, cz), solidWall(1, cz, cx), solidWall(1, cz + 1, cx)];   // -x +x -z +z
     function span(lowWall, highWall, salt) {
       var k = hf(cx, cz, salt), size = 1.2 + 4.2 * k * k, at = hf(cx, cz, salt + 1), M = 1.3;
@@ -1068,6 +1215,60 @@ void main(){
     }
     var X = span(wall[0], wall[1], 151), Z = span(wall[2], wall[3], 153);
     return { x0: X[0], x1: X[1], z0: Z[0], z1: Z[1], grid: false };
+  }
+  // A raised or sunken area. It likes solid walls: most sit flush against one, many in a corner.
+  function makeLevel(cx, cz) {
+    function rnd(i) { return hf(cx, cz, 170 + i); }
+    var wall = [solidWall(0, cx, cz), solidWall(0, cx + 1, cz), solidWall(1, cz, cx), solidWall(1, cz + 1, cx)];   // -x +x -z +z
+    var walls = wall[0] + wall[1] + wall[2] + wall[3];
+    if (walls === 4 || rnd(0) >= (walls ? LEVELS_WALLED : LEVELS_OPEN)) return null;
+    function span(lowWall, highWall, i) {
+      var lo = lowWall && rnd(i + 2) < 0.85, hi = highWall && rnd(i + 3) < 0.85;
+      var min = lo ? WT : 1.3, max = C - (hi ? WT : 1.3), room = max - min;
+      var size = 2.6 + (room - 2.6) * rnd(i);
+      if (lo && hi && rnd(i + 1) < 0.6) size = room;                      // right across, wall to wall
+      var a = lo ? min : hi ? max - size : min + (room - size) * rnd(i + 1);
+      return [a, a + size, lo, hi];
+    }
+    var X = span(wall[0], wall[1], 1), Z = span(wall[2], wall[3], 5);
+    var open = [0, 1, 2, 3].filter(function (d) { return ![X[2], X[3], Z[2], Z[3]][d]; });
+    if (!open.length) return null;
+    var sunk = rnd(10) < 0.45, ramp = rnd(11) < 0.35;
+    var T = sunk ? -(0.3 + 0.6 * rnd(12)) : 0.2 + 0.45 * rnd(12);
+    var steps = Math.max(1, Math.min(5, Math.round(Math.abs(T) / 0.15)));
+    var long_ = ramp ? Math.abs(T) * (3 + 2.5 * rnd(13)) : steps * (0.3 + 0.18 * rnd(13));
+    // one way in, or several
+    var many = rnd(9), count = Math.min(open.length, many < 0.4 ? 1 : many < 0.75 ? 2 : many < 0.9 ? 3 : 4);
+    // several ways in are always neighbours round the area, so they join into one staircase or slope
+    var RING = [0, 2, 1, 3], sides, L;
+    for (; count > 0; count--) {
+      var runs = [];
+      for (var r = 0; r < 4; r++) {
+        var m = 0;
+        for (var i = 0; i < count; i++) { var d = RING[(r + i) % 4]; if (open.indexOf(d) < 0) break; m |= 1 << d; }
+        if (i === count) runs.push(m);
+      }
+      if (!runs.length) continue;
+      sides = runs[Math.floor(rnd(17) * runs.length)];
+      var nx = (sides & 1) + (sides >> 1 & 1), nz = (sides >> 2 & 1) + (sides >> 3 & 1);
+      L = long_;
+      if (nx) L = Math.min(L, (X[1] - X[0] - 1.1) / Math.max(nx, nz ? 2 : 1));     // leave room beside and between the flights
+      if (nz) L = Math.min(L, (Z[1] - Z[0] - 1.1) / Math.max(nz, nx ? 2 : 1));
+      if (L >= 0.6 || count === 1) break;
+    }
+    var turns = (sides & 3) && (sides & 12);                  // ways in on neighbouring sides
+    var sw = turns || rnd(14) < 0.35 ? 0 : 1.2 + 1.6 * rnd(15);   // whole side (always, round a corner), or a narrower flight
+    var k = rnd(16), where = k < 0.25 ? 0 : k > 0.75 ? 0.999 : 0.5;
+    return { level: true, x0: X[0], x1: X[1], z0: Z[0], z1: Z[1], sides: sides, ramp: ramp, sunk: sunk, T: T, L: L, sw: sw, where: where };
+  }
+  // position seen from one side of a level area: s runs inward from that side, v along it; a..b is the flight there
+  function levelFrame(h, d, qx, qz) {
+    var ax = d < 2;
+    var wid = ax ? h.z1 - h.z0 : h.x1 - h.x0;
+    var m0 = h.sw > 0 && h.sides & (ax ? 4 : 1) ? h.L : 0, m1 = h.sw > 0 && h.sides & (ax ? 8 : 2) ? h.L : 0;
+    var room = wid - m0 - m1, wide = h.sw > 0 ? Math.min(h.sw, room) : room, a = m0 + (room - wide) * h.where;
+    return { s: d === 0 ? qx - h.x0 : d === 1 ? h.x1 - qx : d === 2 ? qz - h.z0 : h.z1 - qz,
+             v: ax ? qz - h.z0 : qx - h.x0, wid: wid, m0: m0, m1: m1, a: a, b: a + wide, way: !!(h.sides >> d & 1) };
   }
   var holeCache = new Map();
   function holeAt(cx, cz) {
@@ -1088,9 +1289,55 @@ void main(){
     if (!h) return best;
     var qx = x - cx * C, qz = z - cz * C;
     function box(x0, x1, z0, z1) { best = Math.min(best, sdb(qx - (x0 + x1) / 2, qz - (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2)); }
+    if (h.level) return best;    // raised areas and dips are never fenced: you can drop off any edge (see climbs)
+    if (fallOK) return best;     // walking by hand, a shaft is something you can step into
     if (h.grid) { box(h.x0, 3.5, h.z0, 3.5); box(4.5, h.x1, h.z0, 3.5); box(h.x0, 3.5, 4.5, h.z1); box(4.5, h.x1, 4.5, h.z1); return best; }
     box(h.x0, h.x1, h.z0, h.z1);
     return best;
+  }
+  var fallOK = false;
+  // the open shaft under this point, if any, in world metres
+  function shaftAt(x, z) {
+    var cx = Math.floor(x / C), cz = Math.floor(z / C), h = holeAt(cx, cz);
+    if (!h || h.level) return null;
+    var qx = x - cx * C, qz = z - cz * C, x0 = h.x0, x1 = h.x1, z0 = h.z0, z1 = h.z1;
+    if (h.grid) { if (qx < 4) x1 = 3.5; else x0 = 4.5; if (qz < 4) z1 = 3.5; else z0 = 4.5; }
+    var E = 0.1;                                  // a toe over the edge is not a fall
+    if (qx < x0 + E || qx > x1 - E || qz < z0 + E || qz > z1 - E) return null;
+    return { x0: cx * C + x0, x1: cx * C + x1, z0: cz * C + z0, z1: cz * C + z1 };
+  }
+  window.__shaftAt = shaftAt;
+  function floorH(x, z) {     // height of the floor underfoot
+    var cx = Math.floor(x / C), cz = Math.floor(z / C), h = holeAt(cx, cz);
+    if (!h || !h.level) return 0;
+    var qx = x - cx * C, qz = z - cz * C;
+    if (qx < h.x0 || qx > h.x1 || qz < h.z0 || qz > h.z1) return 0;
+    if (!(h.sw > 0)) {      // flights that wrap round: the nearest entry side sets the height
+      var near = 1;
+      for (var e = 0; e < 4; e++) { var f = levelFrame(h, e, qx, qz); if (f.way) near = Math.min(near, Math.max(f.s / h.L, 0)); }
+      return h.T * near;
+    }
+    var core = true;
+    for (var d = 0; d < 4; d++) {
+      var fr = levelFrame(h, d, qx, qz);
+      if (!fr.way || fr.s >= h.L) continue;
+      if (fr.v >= fr.a && fr.v <= fr.b) return h.T * Math.max(fr.s / h.L, 0);
+      core = false;
+    }
+    return h.sunk || core ? h.T : 0;
+  }
+  window.__floorH = floorH;
+  // is there a ledge to get up between here and just ahead? Slopes and stairs rise gently; a raised edge jumps
+  function climbs(x0, z0, x1, z1) {
+    var dx = x1 - x0, dz = z1 - z0, len = Math.hypot(dx, dz);
+    if (len < 1e-6) return false;
+    var ux = dx / len, uz = dz / len, prev = floorH(x0, z0);
+    for (var s = 0.04; s < len + 0.24; s += 0.04) {
+      var h = floorH(x0 + ux * s, z0 + uz * s);
+      if (h - prev > 0.1) return true;
+      prev = h;
+    }
+    return false;
   }
   function solidDist(x, z) {
     var best = 1e9, ix = Math.floor(x / C), iz = Math.floor(z / C), o, a, b;
@@ -1213,33 +1460,44 @@ void main(){
     hud.classList.remove("dim");
   });
   addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+  // A click captures the mouse until Esc. Press and hold captures it only until you let go.
+  var HOLD_MS = 500, downAt = 0, holding = false;   // holding: this capture ends with the button
+  function isLocked() { return document.pointerLockElement === canvas; }
+  function askLock() {             // a refused capture is ignored: hold and drag still looks around
+    try { var p = canvas.requestPointerLock(); if (p && p.catch) p.catch(function () {}); } catch (_) {}
+  }
   canvas.addEventListener("pointerdown", function (e) {
-    dragging = true; lx = e.clientX; ly = e.clientY; canvas.classList.add("drag");
+    if (isLocked()) return;                        // already captured: clicks change nothing
+    dragging = true; holding = false; downAt = e.timeStamp;
+    lx = e.clientX; ly = e.clientY; canvas.classList.add("drag");
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     if (e.pointerType === "mouse" && e.button === 0 && canvas.requestPointerLock) {
-      try { var p = canvas.requestPointerLock(); if (p && p.catch) p.catch(function () {}); } catch (_) {}
+      askLock();
     }
   });
   canvas.addEventListener("pointermove", function (e) {
-    if (!dragging) return;
-    var locked = document.pointerLockElement === canvas;
+    var locked = isLocked();
+    if (!dragging && !locked) return;
     var dx = locked ? e.movementX : e.clientX - lx, dy = locked ? e.movementY : e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    if (!locked && e.clientX === 0 && e.clientY === 0) return;   // sent as the lock takes hold: no real position, would jerk the view
     if (st.auto) st.look += dx * 0.004; else st.yaw += dx * 0.004;
     st.pitch = Math.max(-1.2, Math.min(1.2, st.pitch - dy * 0.004));
   });
-  function endDrag() {
-    dragging = false; canvas.classList.remove("drag");
-    if (document.pointerLockElement === canvas) document.exitPointerLock();
-  }
-  var wasLocked = false;
+  function endDrag() { dragging = false; canvas.classList.remove("drag"); }
   document.addEventListener("pointerlockchange", function () {
-    var locked = document.pointerLockElement === canvas;
-    if (locked && !dragging) document.exitPointerLock();      // button was released before the lock arrived
-    else if (!locked && wasLocked) endDrag();                 // Esc or a lost window
-    wasLocked = locked;
+    if (!isLocked()) endDrag();                    // Esc or a lost window
+    else if (!dragging && holding) document.exitPointerLock();      // a hold that ended before the lock arrived
   });
-  canvas.addEventListener("pointerup", endDrag);
-  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("pointerup", function (e) {
+    if (!dragging) return;
+    holding = e.timeStamp - downAt > HOLD_MS;      // only time decides, so a wobble during a click doesn't matter
+    endDrag();
+    if (holding && isLocked()) document.exitPointerLock();
+    else if (!holding && !isLocked() && e.pointerType === "mouse" && e.button === 0 && canvas.requestPointerLock) {
+      askLock();                     // ask once more on release, in case the request on press was dropped
+    }
+  });
+  canvas.addEventListener("pointercancel", function () { holding = true; endDrag(); if (isLocked()) document.exitPointerLock(); });
   setTimeout(function () { hud.classList.add("dim"); }, 9000);
 
   // ---------- GL ----------
@@ -1267,7 +1525,7 @@ void main(){
   } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
   gl.useProgram(prog);
   var U = {};
-  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles", "uFade"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
   gl.bindVertexArray(gl.createVertexArray());
   var P = {};
   ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
@@ -1345,7 +1603,7 @@ void main(){
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.activeTexture(gl.TEXTURE0);
-  var holeTex = gl.createTexture(), holeData = new Float32Array(256 * 256 * 4);
+  var holeTex = gl.createTexture(), holeData = new Float32Array(512 * 256 * 4);
   gl.activeTexture(gl.TEXTURE4);
   gl.bindTexture(gl.TEXTURE_2D, holeTex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1364,19 +1622,55 @@ void main(){
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 128, 128, 0, gl.RG, gl.FLOAT, zoneData);
     holeData.fill(0);
     for (var cz = 0; cz < 256; cz++) for (var cx = 0; cx < 256; cx++) {
-      var h = holeAt(bx * 2 + cx, bz * 2 + cz), t = (cz * 256 + cx) * 4;
+      var h = holeAt(bx * 2 + cx, bz * 2 + cz), t = (cz * 512 + cx) * 4;
       var vx = bx * 2 + cx, vz = bz * 2 + cz;
       var post = !((vx & 1) === 1 && (vz & 1) === 1 && zoneR(vx - 1, vz - 1) >= HALLR) && pillC(vx, vz) ? 32 : 0;
-      holeData[t] = 16 * (post + (h ? (h.grid ? 16 : 0) : 0)) + (h ? h.x0 : 0);
+      holeData[t] = 16 * (post + (h ? (h.grid ? 16 : 0) + (h.level ? 64 : 0) : 0)) + (h ? h.x0 : 0);
       if (h) { holeData[t + 1] = h.z0; holeData[t + 2] = h.x1; holeData[t + 3] = h.z1; }
+      if (h && h.level) { var t2 = t + 256 * 4; holeData[t2] = h.T; holeData[t2 + 1] = h.L; holeData[t2 + 2] = h.sw; holeData[t2 + 3] = 2 * (h.sides + (h.ramp ? 16 : 0)) + h.where; }
     }
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, holeTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 256, 0, gl.RGBA, gl.FLOAT, holeData);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 512, 256, 0, gl.RGBA, gl.FLOAT, holeData);
     gl.activeTexture(gl.TEXTURE0);
   }
 
+  // falling down a shaft: drop, black out, arrive somewhere far away, drop in from the ceiling
+  var drop = null, fade = 0, dip = 0;
+  function arrive() {
+    for (var n = 0; n < 4000; n++) {
+      var a = Math.random() * 2 * Math.PI, r = 400 + 500 * Math.random();
+      var x = st.x + Math.sin(a) * r, z = st.z + Math.cos(a) * r;
+      if (zoneR(Math.floor(x / C), Math.floor(z / C)) >= CORRR) continue;   // land in an office area
+      if (solidDist(x, z) > 1.2 && floorH(x, z) === 0 && canLeave(x, z)) {
+        st.x = x; st.z = z;
+        return true;
+      }
+    }
+    return false;
+  }
+  function falling(dt) {
+    drop.t += dt; st.speed = 0;
+    if (drop.into) {                                   // coming in: straight down through the ceiling to the floor
+      fade = Math.max(0, fade - dt * 8);
+      eyeFloor -= 7.5 * dt;
+      if (eyeFloor <= 0) { eyeFloor = 0; dip = 1.05; drop = null; }         // hit hard: end up almost on the carpet
+      return;
+    }
+    var m = 0.45, s = drop.shaft, k = Math.min(1, dt * 9);
+    st.x += (Math.max(s.x0 + m, Math.min(s.x1 - m, st.x)) - st.x) * k;      // away from the sides
+    st.z += (Math.max(s.z0 + m, Math.min(s.z1 - m, st.z)) - st.z) * k;
+    drop.v = Math.min(20, drop.v + 24 * dt); eyeFloor -= drop.v * dt;
+    fade = Math.max(0, Math.min(1, (drop.t - 0.55) / 0.35));
+    if (drop.t < 0.95) return;
+    if (!arrive()) { st.x = drop.from[0]; st.z = drop.from[1]; }
+    drop = { into: true, t: 0 }; eyeFloor = 3.9; fall = 0; fade = 1;        // well above the ceiling
+  }
+
   function step(dt) {
+    if (drop) { falling(dt); return; }
+    fade = Math.max(0, fade - dt * 4);
+    if (dip > 0.3) { st.speed = 0; return; }   // picking yourself up
     var ax = st.x, az = st.z, move = 0, strafe = 0;
     if (st.auto) {
       st.retarget -= dt;
@@ -1401,6 +1695,9 @@ void main(){
     var fx = Math.sin(st.yaw), fz = Math.cos(st.yaw);
     st.x += (fx * move + fz * strafe) * dt;
     st.z += (fz * move - fx * strafe) * dt;
+    if (climbs(ax, az, st.x, az)) st.x = ax;          // one axis at a time, so you slide along a ledge
+    if (climbs(st.x, az, st.x, st.z)) st.z = az;
+    fallOK = !st.auto;
     for (var i = 0; i < 4; i++) {
       var d = solidDist(st.x, st.z);
       if (d >= R) break;
@@ -1410,11 +1707,16 @@ void main(){
       var gl2 = Math.hypot(gx, gz) || 1;
       st.x += (gx / gl2) * (R - d + 0.002); st.z += (gz / gl2) * (R - d + 0.002);
     }
+    if (floorH(st.x, st.z) - floorH(ax, az) > 0.15) { st.x = ax; st.z = az; }
+    fallOK = false;
+    var shaft = !st.auto && shaftAt(st.x, st.z);
+    if (shaft) drop = { shaft: shaft, t: 0, v: 4, from: [ax, az] };
     var moved = Math.hypot(st.x - ax, st.z - az);
     st.phase += moved * 4.2;
     if (st.auto && dt > 0 && moved < move * dt * 0.25) st.retarget = 0;
   }
 
+  var eyeFloor = 0, fall = 0;
   function draw(now) {
     var dt = Math.min(0.05, (now - last) / 1000); last = now;
     ftAvg += ((dt * 1000) - ftAvg) * 0.1;
@@ -1433,17 +1735,24 @@ void main(){
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.useProgram(prog);
     gl.viewport(0, 0, texW, texH);
+    var ground = floorH(st.x, st.z);                  // stepping off a ledge is a short fall, not a jump cut
+    if (drop) { /* falling() moves the camera */ }
+    else if (eyeFloor - ground > 0.1) { fall += 9.8 * dt; eyeFloor = Math.max(ground, eyeFloor - fall * dt); }
+    else { if (fall > 1.5) dip = Math.max(dip, 0.16); eyeFloor = ground; fall = 0; }      // knees give on landing
+    dip = Math.max(0, dip - dt * (dip > 0.3 ? 0.9 : 0.55));
+    window.__eyeFloor = eyeFloor;
     var bob = Math.sin(st.phase) * 0.028 * Math.min(1, st.speed);
     var sway = Math.sin(st.phase * 0.5) * 0.006 * Math.min(1, st.speed);
     var tsec = q.has("t") ? parseFloat(q.get("t")) : (now - t0) / 1000;
     gl.uniform2f(U.uRes, texW, texH);
     gl.uniform1f(U.uTime, tsec);
-    gl.uniform3f(U.uPos, lxm, 1.62 + bob, lzm);
+    gl.uniform3f(U.uPos, lxm, 1.62 + eyeFloor + bob - Math.max(dip, 0), lzm);
     gl.uniform2f(U.uAng, st.yaw + (st.auto ? st.look : 0) + sway, st.pitch);
     gl.uniform2i(U.uOrgC, orgC[0], orgC[1]);
     gl.uniform2i(U.uOrgL, (orgC[0] / 2) * 5, (orgC[1] / 3) * 10);
     gl.uniform2i(U.uOrgT, orgC[0] * 10, orgC[1] * 10);
     gl.uniform1i(U.uDebug, debug);
+    gl.uniform1f(U.uFade, fade);
     gl.uniform1ui(U.uSeed, seedH);
     updateZones();
     gl.uniform1i(U.uZones, 3);
