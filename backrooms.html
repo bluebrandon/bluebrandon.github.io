@@ -1206,11 +1206,14 @@ void main(){
     }
     if (hf(cx, cz, 150) >= HOLES) return makeLevel(cx, cz);
     var wall = [solidWall(0, cx, cz), solidWall(0, cx + 1, cz), solidWall(1, cz, cx), solidWall(1, cz + 1, cx)];   // -x +x -z +z
+    var small = hf(cx, cz, 155) < 0.15;                   // the odd small one; the rest are big
     function span(lowWall, highWall, salt) {
-      var k = hf(cx, cz, salt), size = 1.2 + 4.2 * k * k, at = hf(cx, cz, salt + 1), M = 1.3;
-      if (lowWall && (at < 0.5 || !highWall) && at < 0.8) return [WT, WT + size];          // up against a wall
-      if (highWall && at < 0.8) return [C - WT - size, C - WT];
-      var a = M + at * Math.max(C - 2 * M - size, 0);
+      var k = hf(cx, cz, salt), at = hf(cx, cz, salt + 1), M = 1.5;   // M: walkway left wherever it is not against a wall
+      var size = small ? 1.2 + 1.0 * k : 2.9 + 2.7 * k;
+      if (lowWall && (at < 0.5 || !highWall) && at < 0.8) return [WT, WT + Math.min(size, C - WT - M)];          // up against a wall
+      if (highWall && at < 0.8) return [C - WT - Math.min(size, C - WT - M), C - WT];
+      size = Math.min(size, C - 2 * M);
+      var a = M + at * (C - 2 * M - size);
       return [a, a + size];
     }
     var X = span(wall[0], wall[1], 151), Z = span(wall[2], wall[3], 153);
