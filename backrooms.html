@@ -102,6 +102,7 @@ float vn(vec2 q, ivec2 off, uint salt){
 // ---------- zones: each 2x2 block of wall cells is an office or a tall hall ----------
 // The layout (zone type, which hallway arms are open) is worked out once in the JS and read from a table: see zoneInfo there.
 uniform highp sampler2D uZones;
+uniform sampler2D uPaper;           // one repeat of the wallpaper print: 0 = ground, 1 = ink
 uniform highp sampler2D uHoles;   // per cell: x0, z0, x1, z1 of the hole in metres (x1 = 0: none); x0 also carries flags
 uniform ivec2 uZoneBase;
 vec2 zoneTx(ivec2 zn){ return texelFetch(uZones, clamp(zn - uZoneBase, ivec2(0), ivec2(127)), 0).rg; }
@@ -247,7 +248,7 @@ void pillarD(vec3 p, ivec2 v, inout float best, inout float mat){
   float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rr;
   if (d < best) { best = d; mat = 3.0; }
 }
-float scene(vec3 p, out float mat){
+float walls(vec3 p, out float mat){
   float best = 1e5; mat = 0.0;
   float fx = p.x / C, fz = p.z / C;
   int ix = int(floor(fx)), iz = int(floor(fz));
@@ -278,6 +279,29 @@ float scene(vec3 p, out float mat){
   if (bz.y < best) corrD(p, zn + ivec2(0, zs.y), best, mat);
   if (length(bz) < best) corrD(p, zn + zs, best, mat);
   return best;
+}
+// Walls plus their mouldings, which stand a little proud: each is the wall grown outwards within a band of heights.
+float scene(vec3 p, out float mat){
+  float d = walls(p, mat);
+  if (d > 0.1) return d - 0.03;                           // nowhere near: no moulding reaches further than this
+  float t = d;
+  // The paint treats a face as hall plaster if the room it looks into is a hall, or it is the side of a hall opening.
+  // There's no normal here, so count a hall within 0.2 m, or the mouldings stand proud of plain plaster.
+  bool nearHall = false;
+  for (int k = 0; k < 4; k++) {
+    vec2 q = p.xz + 0.2 * vec2((k & 1) == 0 ? -1.0 : 1.0, (k & 2) == 0 ? -1.0 : 1.0);
+    if (zoneH(ivec2(floor(q / C)) + uOrgC) > 3.0) nearHall = true;
+  }
+  if (p.y < 0.12 && mat != 5.0) {                         // baseboard (the low ledges in the halls are bare)
+    float bh = (mat == 6.0 || nearHall) ? 0.10 : 0.11;
+    t = min(t, max(d - 0.018, p.y - bh));
+  } else if (mat == 2.0) {                                // the wooden cap on an office half wall
+    t = min(t, max(d - 0.03, abs(p.y - (HWH - 0.035)) - 0.035));
+  } else if (mat != 5.0 && mat != 6.0 && abs(p.y - 0.95) < 0.06) {       // chair rail, on the walls wallMat paints one on
+    if (hf(ivec2(floor(p.xz / 2.0)) + uOrgC * 4, 93u) < 0.12 && !nearHall)
+      t = min(t, max(d - 0.016, abs(p.y - 0.95) - 0.017));
+  }
+  return t;
 }
 // the ceiling is solid above each cell's own height, so a tall hall next to an office leaves a real step
 const ivec2 NB[5] = ivec2[5](ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
@@ -367,6 +391,8 @@ vec4 fixtureC(ivec2 id){
 ivec2 latticeAt(vec2 q){ return ivec2(floor((q - 8.0) / CS + 0.5)) + (uOrgC / 2) * 5; }
 
 float gFloor = 0.0;   // height of the floor under the point being shaded (not 0 in a sunken area)
+// Corner shading and shadows look at the bare walls: a moulding's own shadow is thinner than a pixel and came out as
+// a row of dark specks, so wallMat paints it instead.
 float ambOcc(vec3 p, vec3 n, float Hz){
   vec3 occ = vec3(0.0); float sca = 1.0;            // walls, floor, ceiling
   for (int i = 0; i < 5; i++) {
@@ -374,7 +400,7 @@ float ambOcc(vec3 p, vec3 n, float Hz){
     // on floors and ceilings the long samples only see walls sideways, and the nearest one changes along diagonals: skip them
     // blended by how level the surface is: a hard cutoff drew a line partway round arches
     float m, d = h, level = smoothstep(0.5, 0.98, abs(n.y));
-    if (i < 3 || level < 1.0) d = scene(p + n * h, m);
+    if (i < 3 || level < 1.0) d = walls(p + n * h, m);
     if (i > 2) d = mix(d, h, level);
     // the ceiling only occludes surfaces that can see it; counting it for floors made the carpet jump at every ceiling-height border
     float dCeil = (n.y > 0.5) ? 1e5 : Hz - (p.y + n.y * h);
@@ -426,7 +452,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   if (!tall && nsh > 0) {     // offices and hallways: walk the ray, never stepping past anything that could darken it
     float te = max(dl - 0.15, 0.1); t = 0.1;
     for (int k = 0; k < 64; k++) {
-      float h = scene(so + sl * t, m);
+      float h = walls(so + sl * t, m);
       res = min(res, 1.3 * h / t);
       if (res < 0.002 || t >= te) break;
       float cap = min(res, 1.0);
@@ -436,7 +462,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   if (tall) for (int k = 0; k < nsh; k++) {
     // office samples are spread evenly along the ray, so they move smoothly from pixel to pixel: no rings, no grain
     if (!tall) t = mix(0.1, max(dl - 0.15, 0.1), float(k) / 11.0);
-    float h = scene(so + sl * t, m);
+    float h = walls(so + sl * t, m);
     if (tall && h < 0.0) { res = 0.0; break; }   // inside a wall: fully shadowed (the estimate below squares h and lost the sign)
     float hs = h;
     if (tall) {   // when the nearest surface is the one we stand on, the ray is only skimming it: that is no occluder, and counting it made the shadow step with the sample spacing
@@ -516,36 +542,41 @@ vec3 wallMat(vec3 p, vec3 n, float mat, float fw, float Hz){
   if (mat == 6.0) {                     // hallway: plain plaster with a dark skirting
     float tone = 0.90 + 0.16 * vn(vec2(u * 0.25, p.y * 0.2), ivec2(offU * 2, 0), 92u);
     vec3 pc = vec3(0.72, 0.68, 0.45) * tone;
+    if (n.y > 0.5 && p.y < 0.2) return pc * mix(0.62, 0.74, 1.0 - smoothstep(0.006, 0.018, gPix));   // top of the skirting
     return mix(pc, pc * 0.62, smoothstep(0.105 + fw, 0.095 - fw, p.y));
   }
   if (Hz > 3.0) {                       // hall: smooth cream plaster, no pattern
     float tone = 0.90 + 0.16 * vn(vec2(u * 0.25, p.y * 0.2), ivec2(offU * 2, 0), 92u);
-    if (mat == 5.0 && n.y > 0.5) return vec3(0.64, 0.57, 0.38) * tone;   // ledge top
+    if (mat == 5.0 && n.y > 0.5 && p.y > 0.3) return vec3(0.64, 0.57, 0.38) * tone;   // ledge top
     vec3 pc = vec3(0.72, 0.68, 0.45) * tone;
+    if (n.y > 0.5 && p.y < 0.2) return pc * mix(0.62, 0.74, 1.0 - smoothstep(0.006, 0.018, gPix));
     return mat == 5.0 ? pc * 0.92 : mix(pc, pc * 0.62, smoothstep(0.105 + fw, 0.095 - fw, p.y));
   }
   ivec2 off = ivec2(offU * 5, 0);
-  if (mat == 2.0 && n.y > 0.5) return wood(vec2(u, p.y), ivec2(offU * 128, 0));
-  const float P = 0.12;
-  float rib = 0.5 + 0.5 * cos(6.28318 * u / P);
-  float amp = 0.055 * (1.0 - smoothstep(0.35, 0.9, fw / P));
-  float tone = 1.0 + amp * (rib - 0.5) * 2.0;
+  if (mat == 2.0 && n.y > 0.5 && p.y > 0.5) return wood(vec2(u, p.y), ivec2(offU * 128, 0));
+  float tone = 1.0;
   tone *= 0.90 + 0.18 * vn(vec2(u * 0.625, p.y * 0.5), off, 92u);
-  float seam = abs(fract(u / 1.2 + 0.5) - 0.5) * 1.2;
-  tone *= 1.0 - 0.06 * (1.0 - smoothstep(0.0, 0.012 + fw, seam));
-  vec3 col = vec3(0.80, 0.70, 0.36) * tone;
+  vec3 col = vec3(0.83, 0.73, 0.385) * tone;
+  // the print: 0.32 x 0.344 m, so a whole number of repeats fits a cell. The mipmaps fade it out with distance;
+  // the footprint is taken a little small so that it stays legible across a room.
+  float ink = textureGrad(uPaper, vec2(u / 0.32, -p.y / 0.34375), vec2(0.7 * (alongX ? gFoot.z : gFoot.x) / 0.32, 0.0), vec2(0.0, 0.7 * gFoot.y / 0.34375)).r;
+  col *= mix(vec3(1.0), vec3(0.958, 0.956, 0.938), ink);
   // baseboard
   float bb = smoothstep(0.11 + gFoot.y, 0.11 - gFoot.y, p.y);
   col = mix(col, vec3(0.62, 0.47, 0.18), bb);
+  if (n.y > 0.5 && p.y < 0.2) col = mix(vec3(0.62, 0.47, 0.18), vec3(0.74, 0.58, 0.25), 1.0 - smoothstep(0.006, 0.018, gPix));   // lit top edge
+  else col *= 1.0 - 0.22 * (1.0 - bb) * step(0.11, p.y) * (1.0 - smoothstep(0.11, 0.135, p.y));
   // chair rail on some walls
   ivec2 cell = ivec2(floor(vec2(p.x, p.z) / 2.0)) + uOrgC * 4;
   if (mat != 2.0 && hf(cell, 93u) < 0.12) {
     float rail = cov(p.y - 0.95, 0.017, gFoot.y);
-    col = mix(col, vec3(0.42, 0.22, 0.08), rail);
+    col *= 1.0 - 0.3 * smoothstep(0.05, 0.02, abs(p.y - 0.915)) * step(p.y, 0.933);      // shadow under the rail
+    col = mix(col, vec3(0.42, 0.22, 0.08) * (n.y > 0.5 ? 1.5 : 1.0), n.y > 0.5 && abs(p.y - 0.97) < 0.02 ? 1.0 : rail);
   }
   // wood trim under the half wall cap
   if (mat == 2.0) {
     float tr = smoothstep(HWH - 0.07 - gFoot.y, HWH - 0.07 + gFoot.y, p.y);
+    col *= 1.0 - 0.35 * smoothstep(HWH - 0.13, HWH - 0.07, p.y) * (1.0 - tr);            // shadow under the cap
     col = mix(col, vec3(0.45, 0.25, 0.09), tr);
   }
   return col;
@@ -772,7 +803,16 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
     } else if (n.y < 0.999) alb *= 0.9;                // so is a slope
     alb *= 1.0 - 0.28 * max(-p.y, 0.0);               // and the lower you go, so steps down show from above
   } else if (hit) {
-    p = ro + rd * t; n = calcN(p);
+    p = ro + rd * t;
+    // At the under-edge of a half wall's cap the slope of the field says nothing useful (dark specks): ask just below it.
+    vec3 pn = p;
+    if (mat == 2.0 && p.y > HWH - 0.1 && p.y < HWH - 0.055) pn.y = HWH - 0.15;
+    // The top of a baseboard or chair rail is often under a pixel deep on screen, and then comes and goes as a dashed
+    // line. There, shade it like the face below it.
+    bool top = p.y > 0.095 && p.y < 0.12;
+    if (top && 0.018 * max(-rd.y, 0.0) < 1.6 * t * pixAng) pn.y = p.y - 0.025;
+    if (mat != 2.0 && mat != 5.0 && abs(p.y - 0.95) < 0.04 && t > 2.0) pn.y = 0.95;   // the same for the chair rail
+    n = calcN(pn);
     float fw = t * pixAng / max(abs(dot(n, rd)), 0.15);
     Hz = zoneH(ivec2(floor((p.xz + n.xz * 0.15) / C)) + uOrgC);
     gPix = t * pixAng; gSlant = rd.xz / max(abs(dot(n, rd)), 0.04);
@@ -1241,7 +1281,7 @@ void main(){
     var steps = Math.max(1, Math.min(5, Math.round(Math.abs(T) / 0.15)));
     var long_ = ramp ? Math.abs(T) * (3 + 2.5 * rnd(13)) : steps * (0.3 + 0.18 * rnd(13));
     // one way in, or several
-    var many = rnd(9), count = Math.min(open.length, many < 0.4 ? 1 : many < 0.75 ? 2 : many < 0.9 ? 3 : 4);
+    var count = Math.min(open.length, rnd(9) < 0.6 ? 1 : 2);      // never more than two
     // several ways in are always neighbours round the area, so they join into one staircase or slope
     var RING = [0, 2, 1, 3], sides, L;
     for (; count > 0; count--) {
@@ -1261,7 +1301,9 @@ void main(){
     }
     var turns = (sides & 3) && (sides & 12);                  // ways in on neighbouring sides
     var sw = turns || rnd(14) < 0.35 ? 0 : 1.2 + 1.6 * rnd(15);   // whole side (always, round a corner), or a narrower flight
-    var k = rnd(16), where = k < 0.25 ? 0 : k > 0.75 ? 0.999 : 0.5;
+    var where = rnd(16) < 0.5 ? 0 : 1;                        // a narrow flight lines up with one side, never the middle
+    var across = sides & 3 ? Z[1] - Z[0] : X[1] - X[0];       // width of the edge it comes off
+    if (sw > 0 && across - sw < 0.8) sw = 0;                  // nearly the whole side: make it the whole side
     return { level: true, x0: X[0], x1: X[1], z0: Z[0], z1: Z[1], sides: sides, ramp: ramp, sunk: sunk, T: T, L: L, sw: sw, where: where };
   }
   // position seen from one side of a level area: s runs inward from that side, v along it; a..b is the flight there
@@ -1528,7 +1570,7 @@ void main(){
   } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
   gl.useProgram(prog);
   var U = {};
-  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles", "uFade"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles", "uFade", "uPaper"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
   gl.bindVertexArray(gl.createVertexArray());
   var P = {};
   ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
@@ -1612,6 +1654,41 @@ void main(){
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.activeTexture(gl.TEXTURE0);
+
+  // Wallpaper print, drawn here: a ribbon stripe with ragged ovals, pinstripes, and a column of ragged chevrons.
+  (function () {
+    // Two columns, the second dropped by half a repeat, so the arrows run in diagonals. 128 texels = one column = 16 cm.
+    var P = 128, W = 2 * P, H = 276,     // H: 8 arrows up a 2.75 m wall
+        data = new Uint8Array(W * H);
+    function rag(a, b) { var s = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453; return s - Math.floor(s) - 0.5; }
+    function ink(x, y) {                                   // x, y in texels
+      var col = Math.floor(x / P) % 2, f = (x % P) / P;
+      if (f < 0.22) {                                      // ribbon: solid edges around a chain of ovals
+        if (f < 0.04 || f > 0.18) return 1;
+        var R = H / 9, dy = (y % R) / (R / 2) - 1, dx = (f - 0.11) / 0.052;
+        return Math.abs(dx) + dy * dy * 0.9 < 1 + 0.35 * rag(Math.floor(y / 4), 7) ? 0.1 : 0.75;
+      }
+      if (f > 0.265 && f < 0.285 || f > 0.945 && f < 0.965) return 0.85;   // pinstripes
+      var c = Math.abs(f - 0.61) / 0.29;                   // 0 at the middle of the chevron column, 1 at its sides
+      if (c > 1) return 0;
+      var v = y - col * H / 2 - 62 * c + 11 * rag(Math.floor(x / 5), 3) + 4 * rag(Math.floor(x / 3), Math.floor(y / 4));
+      v = ((v % H) + H) % H;
+      return v < 44 || v > 72 && v < 96 ? 0.9 : 0;        // a heavy arrow with a lighter one under it
+    }
+    for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) {
+      var sum = 0;
+      for (var k = 0; k < 9; k++) sum += ink(x + (k % 3) / 3, y + Math.floor(k / 3) / 3);
+      data[y * W + x] = Math.round(sum / 9 * 255);
+    }
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, W, H, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    var aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+    if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    gl.activeTexture(gl.TEXTURE0);
+  })();
   function updateZones() {
     var bx = Math.floor(st.x / (C * 16)) * 8 - 60, bz = Math.floor(st.z / (C * 16)) * 8 - 60;
     if (bx === zoneBase[0] && bz === zoneBase[1]) return;
@@ -1760,6 +1837,7 @@ void main(){
     updateZones();
     gl.uniform1i(U.uZones, 3);
     gl.uniform1i(U.uHoles, 4);
+    gl.uniform1i(U.uPaper, 5);
     gl.uniform2i(U.uZoneBase, zoneBase[0], zoneBase[1]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (vhsOn) updateOsd(Math.max(0, Math.floor((now - t0) / 1000)));
