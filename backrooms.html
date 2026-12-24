@@ -288,7 +288,7 @@ float scene(vec3 p, out float mat){
   // The paint treats a face as hall plaster if the room it looks into is a hall, or it is the side of a hall opening.
   // There's no normal here, so count a hall within 0.2 m, or the mouldings stand proud of plain plaster.
   bool nearHall = false;
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < 4 && (p.y < 0.12 || abs(p.y - 0.95) < 0.06); k++) {
     vec2 q = p.xz + 0.2 * vec2((k & 1) == 0 ? -1.0 : 1.0, (k & 2) == 0 ? -1.0 : 1.0);
     if (zoneH(ivec2(floor(q / C)) + uOrgC) > 3.0) nearHall = true;
   }
@@ -508,11 +508,19 @@ vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
   vec3 direct = vec3(0.0), bounce = vec3(0.0);
   if (cn < 0.999) {                                    // 3x3 grid fixtures around the nearest one; each fades to zero before it can leave the set
     ivec2 l0 = ivec2(floor((p.x - LOX) / LX + 0.5), floor((p.z - LOZ) / LZ + 0.5)) + uOrgL;
-    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) addLight(fixture(l0 + ivec2(a, b)), p, n, isCeil, direct, bounce);
+    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) {
+      ivec2 id = l0 + ivec2(a, b);
+      vec2 dp = vec2(float(id.x - uOrgL.x) * LX + LOX, float(id.y - uOrgL.y) * LZ + LOZ) - p.xz;
+      if (dot(dp, dp) < 3.6 * 3.6) addLight(fixture(id), p, n, isCeil, direct, bounce);   // further lamps add nothing
+    }
   }
   if (cn > 0.0) {                                      // hallway lattice
     ivec2 k0 = latticeAt(p.xz);
-    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) addLight(fixtureC(k0 + ivec2(a, b)), p, n, isCeil, direct, bounce);
+    for (int a = -1; a < 2; a++) for (int b = -1; b < 2; b++) {
+      ivec2 id = k0 + ivec2(a, b);
+      vec2 dp = vec2(id - (uOrgC / 2) * 5) * CS + 8.0 - p.xz;
+      if (dot(dp, dp) < 3.6 * 3.6) addLight(fixtureC(id), p, n, isCeil, direct, bounce);
+    }
   }
   vec3 lc = vec3(1.0, 0.95, 0.80);
   vec3 amb = vec3(0.165, 0.150, 0.088);
