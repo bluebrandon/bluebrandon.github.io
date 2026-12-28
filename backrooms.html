@@ -123,6 +123,24 @@ bool armOpen(ivec2 zl, int o){ return (int(zoneTx(zl).g) & (1 << o)) != 0; }
 ivec2 zoneOf(ivec2 cell){ return ivec2(floor(vec2(cell) * 0.5)); }
 float sdb(vec2 q, vec2 he){ vec2 d = abs(q) - he; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }
 
+// Some halls have every lamp off.
+const float DEADHALLS = 0.3;
+float zonePower(ivec2 zn){ return (zoneType(zn) >= HALLR && hf(zn, 180u) < DEADHALLS) ? 0.0 : 1.0; }
+// How much lamp light reaches each part of the floor plan, spread through openings and stopped by walls (worked out in the JS).
+uniform sampler2D uLight;
+uniform vec2 uLightOrg;               // metres from the origin to the map's corner
+float fillAt(vec2 q){ return texture(uLight, (q - uLightOrg) / 160.0).r; }
+float gFill = 1.0;                    // the value on the side the shaded surface faces
+// Every hall wall stands on its block's border, so inside a hall also look 0.6 m in from the border and take the darker:
+// otherwise the value from the far side of the wall seeps round corners as a bright seam.
+float fillFor(vec3 p, vec3 n){
+  vec2 q = p.xz + n.xz * 0.5;
+  float f = fillAt(q);
+  vec2 in_ = p.xz + n.xz * 0.02, zo = floor(in_ / 16.0) * 16.0;
+  if (zoneType(ivec2(floor(in_ / 16.0)) + uOrgC / 2) >= HALLR) f = min(f, fillAt(clamp(q, zo + 0.6, zo + 15.4)));
+  return f;
+}
+
 // ---------- geometry ----------
 // Set by walls(): the nearest surface is a wall that carries a chair rail. A whole 16 m stretch has one or none, so a
 // rail never stops partway along, and pillars, hallways, half walls and hall walls never get one.
@@ -372,7 +390,7 @@ vec4 fixture(ivec2 id){
   if (isCorr(r)) {
     on = 0.0;                                               // hallways have their own light lattice, see fixtureC
   } else if (r >= HALLR) {
-    on = 1.0;                                               // downlights sit on the plain grid, all lit
+    on = zonePower(zoneOf(ivec2(floor(xz / C)) + uOrgC));    // downlights sit on the plain grid; a dead hall has none lit
   } else {
     float zone = hf(ivec2(floor(vec2(id) / 4.0)), 72u);
     float pOn = mix(0.05, 0.88, smoothstep(0.2, 0.7, zone));
@@ -458,12 +476,14 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   if (wgt <= 0.0 || fx.w <= 0.0) return;
   float gain = isCorr(zoneR(ivec2(floor(fx.xz / C)) + uOrgC)) ? 0.8 : 1.0;   // hallways are dimmer
   if (fx.y > 3.0) { wgt = max(wgt - 0.03, 0.0) / 0.97; if (wgt <= 0.0) return; }
-  float on = fx.w * wgt * gain;
+  float on = fx.w * wgt * gain * smoothstep(0.1, 0.5, fx.w);   // a lamp too weak to look lit casts nothing
   vec3 L = fx.xyz;
   vec3 dv = L - p; float d2 = dot(dv, dv), dl = sqrt(d2); vec3 l = dv / dl;
   // Soft shadow towards the fixture. Office ceilings skip it: they only catch bounce light.
   // Tall rooms test every surface, ceilings included, so a lamp never lights the far side of a wall.
   bool tall = L.y > 3.0;
+  // low-ceiling lamps aren't fully shadowed (ceilings and bounce skip the test), so keep them out of places no light reaches
+  if (!tall) on *= smoothstep(0.0, 0.6, gFill);
   float ph = 1e10; float res = 1.0, t = 0.08 + (tall ? 0.04 : 0.14) * hf(ivec2(gl_FragCoord.xy), 7u); vec3 so = p + n * (tall ? (isCeil ? 0.3 : 0.1) : 0.04); float m;
   if (tall) { dv = L - vec3(0.0, 0.25, 0.0) - so; dl = length(dv); }
   vec3 sl = tall ? dv / dl : l;
@@ -524,6 +544,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
 
 vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
   float hw = hallness(p), cn = corrness(p);
+  gFill = fillFor(p, n);
   vec3 direct = vec3(0.0), bounce = vec3(0.0);
   // two sets of 3x3 lamps (the office grid, then the hallway lattice) in one loop, so the lamp code exists only once
   ivec2 l0 = ivec2(floor((p.x - LOX) / LX + 0.5), floor((p.z - LOZ) / LZ + 0.5)) + uOrgL;
@@ -543,7 +564,8 @@ vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
   vec3 lc = vec3(1.0, 0.95, 0.80);
   vec3 amb = vec3(0.165, 0.150, 0.088);
   float aoE = ao + (1.0 - ao) * 0.65 * hw;
-  amb *= pow(0.3, darkAt(p.xz) * (1.0 - hw));
+  // the fill light stands in for bounce from the lamps around, so it follows how many of them are on near here
+  amb *= mix(0.01, 1.0, gFill * sqrt(gFill));
   vec3 lit = lc * (direct * 4.4 + bounce * 0.50 * aoE) + amb * aoE * mix(1.0, 1.5, hw);
   lit *= mix(vec3(1.0), vec3(0.72, 0.70, 0.62), cn);
   return lit * mix(vec3(1.0), vec3(0.60, 0.583, 0.517), hw);      // halls are lit more softly and dimly than the offices
@@ -940,7 +962,7 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
   if (emis > 0.0) col = mix(col, vec3(1.0, 0.97, 0.86) * 5.5, emis);
   col += vec3(1.0, 0.95, 0.80) * halo * 0.35;
   float fog = 1.0 - exp(-t * 0.016);
-  col = mix(col, fogc * 0.7 * mix(1.0, 0.2, darkAt(p.xz) * (1.0 - hallness(p))), fog);
+  col = mix(col, fogc * 0.7 * mix(0.02, 1.0, gFill), fog);
   return col * pitDeep;
 }
 
@@ -1466,6 +1488,8 @@ void main(){
       for (var r = 0; r < 40; r += 0.5) {
         for (var k = 0; k < 16; k++) {
           var x = sx + Math.cos(k) * r, z = sz + Math.sin(k) * r;
+          var zx = Math.floor(x / (2 * C)), zz = Math.floor(z / (2 * C));
+          if (zoneInfo(zx, zz).r >= HALLR && hf(zx, zz, 180) < 0.3) continue;   // don't start in a dead hall
           if (solidDist(x, z) > 1.2 && canLeave(x, z)) { st.x = x; st.z = z; r = 99; break; }
         }
       }
@@ -1600,7 +1624,7 @@ void main(){
   } catch (err) { fail("Shader failed to build:\n" + err.message); return; }
   gl.useProgram(prog);
   var U = {};
-  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles", "uFade", "uPaper"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+  ["uRes", "uTime", "uPos", "uAng", "uOrgC", "uOrgL", "uOrgT", "uDebug", "uSeed", "uZones", "uZoneBase", "uHoles", "uFade", "uPaper", "uLight", "uLightOrg"].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
   gl.bindVertexArray(gl.createVertexArray());
   var P = {};
   ["uTex", "uOsd", "uRes", "uTexRes", "uTime", "uVhs", "uCrt"].forEach(function (n) { P[n] = gl.getUniformLocation(post, n); });
@@ -1719,6 +1743,134 @@ void main(){
     if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 8);
     gl.activeTexture(gl.TEXTURE0);
   })();
+  // ---------- light map ----------
+  // Fill light on a 1 m grid: every lamp that is on feeds its square, and light evens out between neighbouring squares
+  // unless a wall is in the way, dying off over a few metres. Walls stand on whole metres, so they fall between squares.
+  var LN = 160, LSPREAD = 2.5, LFULL = 0.35;      // grid size in m; reach in m; share of lamps lit that counts as fully lit
+  var lightTex = gl.createTexture(), lightBase = [NaN, NaN];
+  var lv = new Float32Array(LN * LN), le = new Float32Array(LN * LN), gx = new Float32Array(LN * LN), gz = new Float32Array(LN * LN),
+      solid = new Uint8Array(LN * LN), lpix = new Uint8Array(4 * LN * LN);
+  gl.activeTexture(gl.TEXTURE6);
+  gl.bindTexture(gl.TEXTURE_2D, lightTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.activeTexture(gl.TEXTURE0);
+  function lampLevel(x, z) {                        // twin of the shader's
+    var px = x / 12, pz = z / 12, i = Math.floor(px), j = Math.floor(pz), u = px - i, v = pz - j;
+    u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v);
+    var n = (hf(i, j, 170) * (1 - u) + hf(i + 1, j, 170) * u) * (1 - v) + (hf(i, j + 1, 170) * (1 - u) + hf(i + 1, j + 1, 170) * u) * v;
+    var d = Math.max(0, Math.min(1, (n - 0.44) / 0.4)); d = d * d * (3 - 2 * d);
+    return (1 - d) * (1 - d);
+  }
+  function addLamp(x, z, w, bx, bz) {               // w: brightness; each lamp serves about 7.7 m2 of floor
+    var i = Math.floor(x) - bx, j = Math.floor(z) - bz;
+    var t = Math.max(0, Math.min(1, (w - 0.1) / 0.4)); w *= t * t * (3 - 2 * t);
+    if (i >= 0 && j >= 0 && i < LN && j < LN) le[j * LN + i] += w * 7.68;
+  }
+  // Building the map takes a while, so while walking it is done a slice per frame and swapped in when ready.
+  var lightJob = null;
+  function updateLight() {
+    var ox = Math.abs(st.x - lightBase[0] - LN / 2), oz = Math.abs(st.z - lightBase[1] - LN / 2);
+    var far = !(ox < LN / 3 && oz < LN / 3);        // first frame, or landed somewhere new: nothing usable to show
+    if (far) lightJob = null;
+    if (!lightJob && (far || ox > 14 || oz > 14))
+      lightJob = buildLight(Math.round(st.x / 16) * 16 - LN / 2, Math.round(st.z / 16) * 16 - LN / 2);
+    if (!lightJob) return;
+    var done = lightJob.next().done;
+    while (far && !done) done = lightJob.next().done;
+    if (done) lightJob = null;
+  }
+  function* buildLight(bx, bz) {
+    var i, j, k, x, z;
+    le.fill(0); gx.fill(1); gz.fill(1); solid.fill(0);
+    // office strips and hall downlights
+    for (j = Math.floor((bz - 1.2) / 2.4); j * 2.4 + 1.2 < bz + LN; j++)
+      for (i = Math.floor((bx - 0.8) / 3.2); i * 3.2 + 0.8 < bx + LN; i++) {
+        x = i * 3.2 + 0.8; z = j * 2.4 + 1.2;
+        var cx = Math.floor(x / C), cz = Math.floor(z / C), r = zoneR(cx, cz);
+        if (isCorr(r)) continue;
+        if (r >= HALLR) { if (hf(Math.floor(cx / 2), Math.floor(cz / 2), 180) >= 0.3) addLamp(x, z, 1, bx, bz); continue; }
+        var t = Math.max(0, Math.min(1, (hf(Math.floor(i / 4), Math.floor(j / 4), 72) - 0.2) / 0.5));
+        if (hf(i, j, 71) <= 0.05 + 0.83 * t * t * (3 - 2 * t)) addLamp(x, z, r < CORRR ? lampLevel(x, z) : 1, bx, bz);
+      }
+    // hallway downlights
+    for (j = Math.floor((bz - 8) / 3.2); j * 3.2 + 8 < bz + LN; j++)
+      for (i = Math.floor((bx - 8) / 3.2); i * 3.2 + 8 < bx + LN; i++) {
+        x = i * 3.2 + 8; z = j * 3.2 + 8;
+        var zx = Math.floor(x / (2 * C)), zz = Math.floor(z / (2 * C));
+        if (!isCorr(zoneInfo(zx, zz).r)) continue;
+        var dx = x - (zx * 2 + 1) * C, dz = z - (zz * 2 + 1) * C, ex = Math.abs(dz) < 0.2, nz = Math.abs(dx) < 0.2;
+        var on = (ex && nz) || (ex && (dx > 0 ? armOpen(zx, zz, 0) : armOpen(zx - 1, zz, 0))) || (nz && (dz > 0 ? armOpen(zx, zz, 1) : armOpen(zx, zz - 1, 1)));
+        if (on && hf(i, j, 171) >= 0.18) addLamp(x, z, lampLevel(x, z), bx, bz);
+      }
+    yield;
+    // the solid parts of hallway blocks
+    for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
+      x = bx + i + 0.5; z = bz + j + 0.5;
+      if (corrP(x, z, Math.floor(x / (2 * C)), Math.floor(z / (2 * C))) < 0) solid[j * LN + i] = 1;
+    }
+    yield;
+    // walls: how much of each square's side is left open (half walls let light over)
+    for (var o = 0; o < 2; o++) {
+      var bl = o ? bz : bx, bs = o ? bx : bz;
+      for (var li = Math.ceil((bl + 1) / C); li * C < bl + LN; li++)
+        for (var si = Math.floor(bs / C); si * C < bs + LN; si++) {
+          var e = edgeC(o, li, si); if (!e || e.low) continue;
+          for (k = 0; k < C; k++) {
+            var s0 = si * C + k - bs; if (s0 < 0 || s0 >= LN) continue;
+            var a = Math.max(k, e.u0), b = Math.min(k + 1, e.u1), cover = Math.max(0, b - a);
+            if (e.uc >= 0) cover -= Math.max(0, Math.min(b, e.uc + e.w) - Math.max(a, e.uc - e.w));
+            var at = li * C - bl - 1;
+            if (o) gz[at * LN + s0] *= 1 - cover; else gx[s0 * LN + at] *= 1 - cover;
+          }
+        }
+    }
+    for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
+      k = j * LN + i;
+      if (i === LN - 1 || solid[k] || solid[k + 1]) gx[k] = 0;
+      if (j === LN - 1 || solid[k] || solid[k + LN]) gz[k] = 0;
+    }
+    yield;
+    // even it out (over-relaxed sweeps)
+    var keep = 1 / (LSPREAD * LSPREAD);
+    lv.set(le);
+    for (var pass = 0; pass < 40; pass++) {
+      if (pass % 5 === 4) yield;
+      for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
+        k = j * LN + i;
+        if (solid[k]) continue;
+        var wl = i ? gx[k - 1] : 0, wr = gx[k], wu = j ? gz[k - LN] : 0, wd = gz[k];
+        var sum = keep * le[k] + (wl ? wl * lv[k - 1] : 0) + (wr ? wr * lv[k + 1] : 0) + (wu ? wu * lv[k - LN] : 0) + (wd ? wd * lv[k + LN] : 0);
+        lv[k] += 1.7 * (sum / (keep + wl + wr + wu + wd) - lv[k]);
+      }
+    }
+    yield;
+    // two texels a metre, blended only through open sides, so nothing bleeds across a wall
+    for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
+      k = j * LN + i;
+      for (var q = 0; q < 4; q++) {
+        var sx = q & 1 ? 1 : -1, sz = q & 2 ? 1 : -1;
+        var okx = i + sx >= 0 && i + sx < LN, okz = j + sz >= 0 && j + sz < LN;
+        var v = lv[k];
+        if (solid[k]) {                              // inside a solid block: borrow from the open square beside it
+          v = Math.max(okx ? lv[k + sx] : 0, okz ? lv[k + sz * LN] : 0);
+        } else {
+          var cx_ = okx ? gx[sx > 0 ? k : k - 1] : 0, cz_ = okz ? gz[sz > 0 ? k : k - LN] : 0;
+          var vx = v + cx_ * ((okx ? lv[k + sx] : v) - v), vz = v + cz_ * ((okz ? lv[k + sz * LN] : v) - v);
+          v = 0.5625 * v + 0.1875 * (vx + vz) + 0.0625 * (vx + vz - v);
+        }
+        lpix[(2 * j + (q >> 1)) * 2 * LN + 2 * i + (q & 1)] = Math.round(255 * Math.max(0, Math.min(1, v / LFULL)));
+      }
+    }
+    lightBase = [bx, bz];
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, lightTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2 * LN, 2 * LN, 0, gl.RED, gl.UNSIGNED_BYTE, lpix);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
   function updateZones() {
     var bx = Math.floor(st.x / (C * 16)) * 8 - 60, bz = Math.floor(st.z / (C * 16)) * 8 - 60;
     if (bx === zoneBase[0] && bz === zoneBase[1]) return;
@@ -1868,6 +2020,9 @@ void main(){
     gl.uniform1i(U.uZones, 3);
     gl.uniform1i(U.uHoles, 4);
     gl.uniform1i(U.uPaper, 5);
+    var lt0 = performance.now(); updateLight(); window.__lightMs = Math.max(window.__lightMs || 0, performance.now() - lt0);
+    gl.uniform1i(U.uLight, 6);
+    gl.uniform2f(U.uLightOrg, lightBase[0] - orgC[0] * C, lightBase[1] - orgC[1] * C);
     gl.uniform2i(U.uZoneBase, zoneBase[0], zoneBase[1]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (vhsOn) updateOsd(Math.max(0, Math.floor((now - t0) / 1000)));
