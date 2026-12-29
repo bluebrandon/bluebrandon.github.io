@@ -813,7 +813,7 @@ vec3 render(vec3 ro, vec3 rd, float pixAng){
       float tc = (zoneH(cell + uOrgC) - p.y) / rd.y;
       float tx = rd.x > 1e-4 ? (float(cell.x + 1) * C - p.x) / rd.x : (rd.x < -1e-4 ? (float(cell.x) * C - p.x) / rd.x : 1e5);
       float tz = rd.z > 1e-4 ? (float(cell.y + 1) * C - p.z) / rd.z : (rd.z < -1e-4 ? (float(cell.y) * C - p.z) / rd.z : 1e5);
-      stp = min(dW * 0.88, max(stp, min(tc, min(tx, tz) + 0.01)));
+      stp = min(dW * 0.88, max(stp, min(tc, min(tx, tz) - WT - 0.01)));   // walls poke WT past a cell edge
     }
     t += stp;
     if (t >= tMax) break;
@@ -1476,7 +1476,7 @@ void main(){
 
   // ---------- state ----------
   var R = 0.3;
-  var st = { x: 0, z: 0, yaw: 0, pitch: -0.02, look: 0, lookP: 0, auto: true, phase: 0, speed: 0, target: 0, retarget: 0, bias: Math.random() * 6 };
+  var st = { x: 0, z: 0, yaw: 0, pitch: -0.02, look: 0, lookP: 0, auto: true, phase: 0, speed: 0, target: 0 };
   (function findStart() {
     var sx = q.has("x") ? parseFloat(q.get("x")) : 12, sz = q.has("z") ? parseFloat(q.get("z")) : 12;
     if (!q.has("x")) {
@@ -1506,16 +1506,6 @@ void main(){
     var dx = Math.sin(ang), dz = Math.cos(ang), t = 0.2;
     while (t < max) { if (solidDist(x + dx * t, z + dz * t) < 0.4) return t; t += 0.3; }
     return max;
-  }
-  function pickHeading() {
-    var best = -1e9, bestA = st.yaw;
-    for (var k = -8; k <= 8; k++) {
-      var a = st.yaw + k * 0.35;
-      var cl = clearance(st.x, st.z, a, 14);
-      var score = cl - 1.6 * Math.abs(k * 0.35) + 2.2 * Math.sin(st.bias + k * 0.7 + st.x * 0.01);
-      if (score > best) { best = score; bestA = a; }
-    }
-    st.target = bestA;
   }
   function setAuto(v) {
     st.auto = v; modeBtn.textContent = v ? "Auto-wander" : "Manual";
@@ -1860,12 +1850,23 @@ void main(){
           var v = lv[k];
           if (solid[k]) {                            // inside a solid block: carry on the open square beside it, blended
             v = 0;                                   // the same way, or the wall's foot shows the squares as blotches
-            if (okx && !solid[k + sx] && (wallX[sx > 0 ? k : k - 1] >> t & 1)) {   // never through a wall
-              var m = k + sx; v = lv[m];
-              if (okz && (openZ[sz > 0 ? m : m - LN] >> u & 1)) v += NEAR[t] * (lv[m + sz * LN] - v);
-            } else if (okz && !solid[k + sz * LN] && (wallZ[sz > 0 ? k : k - LN] >> u & 1)) {
-              var m2 = k + sz * LN; v = lv[m2];
-              if (okx && (openX[sx > 0 ? m2 : m2 - 1] >> t & 1)) v += NEAR[u] * (lv[m2 + sx] - v);
+            var ax = okx && !solid[k + sx] && (wallX[sx > 0 ? k : k - 1] >> t & 1),       // never through a wall
+                az = okz && !solid[k + sz * LN] && (wallZ[sz > 0 ? k : k - LN] >> u & 1), vx = 0, vz = 0;
+            if (ax) {
+              var m = k + sx; vx = lv[m];
+              if (okz && (openZ[sz > 0 ? m : m - LN] >> u & 1)) vx += NEAR[t] * (lv[m + sz * LN] - vx);
+            }
+            if (az) {
+              var m2 = k + sz * LN; vz = lv[m2];
+              if (okx && (openX[sx > 0 ? m2 : m2 - 1] >> t & 1)) vz += NEAR[u] * (lv[m2 + sx] - vz);
+            }
+            if (ax && az) {                          // open on two sides, maybe to two different places: go by the nearer face
+              var du = u < 2 ? u : 3 - u, dt = t < 2 ? t : 3 - t;
+              v = du < dt ? vx : dt < du ? vz : Math.min(vx, vz);
+            } else if (ax) v = vx;
+            else if (az) v = vz;
+            else if (okx && okz && solid[k + sx] && solid[k + sz * LN] && !solid[k + sx + sz * LN]) {
+              v = lv[k + sx + sz * LN];              // inside corner of two blocks: the only open square is the diagonal one
             }
           } else {
             var ox_ = okx && (openX[sx > 0 ? k : k - 1] >> t & 1), oz_ = okz && (openZ[sz > 0 ? k : k - LN] >> u & 1);
@@ -1942,19 +1943,135 @@ void main(){
     drop = { into: true, t: 0 }; eyeFloor = 3.9; fall = 0; fade = 1;        // well above the ceiling
   }
 
+  // ---------- auto-wander ----------
+  // Looking along straight lines only finds a doorway by luck, so the walker plans a route: it floods the floor
+  // around it on a grid, picks somewhere it has not been lately, and follows the way there. The search is spread
+  // over frames so it never stalls one.
+  var NAV = 0.3, NR = 70;                     // grid step (fine enough for tight gaps), and search radius in steps (21 m)
+  var route = { path: null, i: 0, job: null, clock: 0, mx: 0, mz: 0, mt: 0, near: new Map(), seen: new Map() };
+  function navKey(i, j) { return (i + 500000) * 1000000 + (j + 500000); }
+  function navAt(i, j) {                      // room to stand at a grid point; the map never changes, so remember it
+    var k = navKey(i, j), d = route.near.get(k);
+    if (d === undefined) {
+      if (route.near.size > 150000) route.near.clear();
+      d = solidDist(i * NAV, j * NAV); route.near.set(k, d);
+    }
+    return d;
+  }
+  function freshness(x, z) {                  // 1 for ground never walked, rising again slowly after a visit
+    var t = route.seen.get(navKey(Math.floor(x / 2), Math.floor(z / 2)));
+    return t === undefined ? 1 : Math.min((route.clock - t) / 900, 0.6);
+  }
+  function walkable(x0, z0, x1, z1) {
+    var n = Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 0.2);
+    for (var s = 1; s <= n; s++) if (solidDist(x0 + (x1 - x0) * s / n, z0 + (z1 - z0) * s / n) < 0.31) return false;
+    return !climbs(x0, z0, x1, z1);
+  }
+  function* plan(x, z, yaw) {
+    var W = 2 * NR + 1, oi = Math.round(x / NAV) - NR, oj = Math.round(z / NAV) - NR;
+    var cost = new Float32Array(W * W).fill(1e9), from = new Int32Array(W * W).fill(-1), done = new Uint8Array(W * W);
+    var heap = [], order = [];
+    function push(c, k) {
+      var n = heap.length; heap.push(null);
+      while (n > 0) { var up = (n - 1) >> 1; if (heap[up][0] <= c) break; heap[n] = heap[up]; n = up; }
+      heap[n] = [c, k];
+    }
+    function pop() {
+      var top = heap[0], last = heap.pop(), n = 0, len = heap.length;
+      while (2 * n + 1 < len) {
+        var m = 2 * n + 1; if (m + 1 < len && heap[m + 1][0] < heap[m][0]) m++;
+        if (heap[m][0] >= last[0]) break; heap[n] = heap[m]; n = m;
+      }
+      if (len) heap[n] = last;
+      return top;
+    }
+    var start = NR * W + NR; cost[start] = 0; push(0, start);
+    var count = 0;
+    while (heap.length) {
+      var k = pop()[1]; if (done[k]) continue; done[k] = 1; order.push(k);
+      var a = k % W, b = (k / W) | 0, i = oi + a, j = oj + b, h = floorH(i * NAV, j * NAV);
+      for (var di = -1; di <= 1; di++) for (var dj = -1; dj <= 1; dj++) {
+        if ((!di && !dj) || a + di < 0 || a + di >= W || b + dj < 0 || b + dj >= W) continue;
+        var m = k + di + dj * W; if (done[m] || Math.hypot(a + di - NR, b + dj - NR) > NR) continue;
+        var d = navAt(i + di, j + dj); if (d < 0.32) continue;
+        if (di && dj && (navAt(i + di, j) < 0.32 || navAt(i, j + dj) < 0.32)) continue;   // no cutting corners
+        var c = cost[k] + (di && dj ? 1.414 : 1) * (1 + 3 * Math.max(0, 0.9 - d));        // keep off the walls
+        if (c >= cost[m]) continue;
+        var h1 = floorH((i + di) * NAV, (j + dj) * NAV);
+        if (h1 !== h && climbs(i * NAV, j * NAV, (i + di) * NAV, (j + dj) * NAV)) continue;
+        cost[m] = c; from[m] = k; push(c, m);
+      }
+      if (++count % 100 === 0) yield;
+    }
+    // somewhere far and fresh, preferably without turning right round
+    var best = -1e9, goal = -1;
+    for (var n = 0; n < order.length; n += 3) {
+      var g = order[n], gx = (oi + g % W) * NAV, gz = (oj + ((g / W) | 0)) * NAV, far = Math.hypot(gx - x, gz - z);
+      if (far < 3) continue;
+      var fresh = 0;
+      for (var u = -1; u <= 1; u++) for (var v = -1; v <= 1; v++) fresh += freshness(gx + u * 3, gz + v * 3);
+      var score = fresh * 2.2 + far * 0.6 + 2 * Math.cos(Math.atan2(gx - x, gz - z) - yaw) + 3 * Math.random();
+      if (score > best) { best = score; goal = g; }
+    }
+    if (goal < 0) return null;
+    var path = [];
+    for (var p = goal; p >= 0; p = from[p]) path.push([(oi + p % W) * NAV, (oj + ((p / W) | 0)) * NAV]);
+    return path.reverse();
+  }
+  // where to head this frame; null while there is no route yet
+  function steer(dt) {
+    route.clock += dt;
+    var cx = Math.floor(st.x / 2), cz = Math.floor(st.z / 2);
+    for (var u = -1; u <= 1; u++) for (var v = -1; v <= 1; v++) route.seen.set(navKey(cx + u, cz + v), route.clock);
+    var p = route.path;
+    route.mt += dt;
+    if (route.mt > 4) {                                     // hardly moved in four seconds: think again
+      if (Math.hypot(st.x - route.mx, st.z - route.mz) < 0.6) p = route.path = null;
+      route.mx = st.x; route.mz = st.z; route.mt = 0;
+    }
+    if (p) {
+      var near = 1e9, at = route.i;
+      for (var n = route.i; n < Math.min(p.length, route.i + 16); n++) {
+        var d = Math.hypot(p[n][0] - st.x, p[n][1] - st.z); if (d < near) { near = d; at = n; }
+      }
+      if (near > 1.5) p = route.path = null; else route.i = at;   // fell, or was walked elsewhere by hand
+    }
+    if ((!p || p.length - route.i < 16) && !route.job) route.job = plan(st.x, st.z, st.yaw);
+    if (route.job) {
+      var t0 = performance.now(), r;
+      do r = route.job.next(); while (!r.done && performance.now() - t0 < 2.5);
+      if (r.done) {
+        route.job = null;
+        if (r.value) {                                    // join the new route at the point nearest to where we are now
+          var q = r.value, best = 1e9, bi = 0;
+          for (var m = 0; m < Math.min(q.length, 26); m++) {
+            var e = Math.hypot(q[m][0] - st.x, q[m][1] - st.z); if (e < best) { best = e; bi = m; }
+          }
+          p = route.path = q; route.i = bi;
+        }
+      }
+    }
+    if (!p) return null;
+    var aim = Math.min(p.length - 1, route.i + 1);
+    for (var s = Math.min(p.length - 1, route.i + 9); s > aim; s--) if (walkable(st.x, st.z, p[s][0], p[s][1])) { aim = s; break; }
+    if (route.i >= p.length - 2) { route.path = null; return null; }
+    return Math.atan2(p[aim][0] - st.x, p[aim][1] - st.z);
+  }
+
   function step(dt) {
     if (drop) { falling(dt); return; }
     fade = Math.max(0, fade - dt * 4);
     if (dip > 0.3) { st.speed = 0; return; }   // picking yourself up
     var ax = st.x, az = st.z, move = 0, strafe = 0;
     if (st.auto) {
-      st.retarget -= dt;
-      if (st.retarget <= 0) { pickHeading(); st.retarget = 0.45; st.bias += 0.35; }
+      var head = steer(dt);
+      if (head !== null) st.target = head;
       var dy = Math.atan2(Math.sin(st.target - st.yaw), Math.cos(st.target - st.yaw));
-      st.yaw += dy * Math.min(1, dt * 1.6);
+      st.yaw += Math.sign(dy) * Math.min(Math.abs(dy) * Math.min(1, dt * 2.5), dt * 1.8);   // turn at a walking pace
       var cl = clearance(st.x, st.z, st.yaw, 3);
-      var want = Math.min(1.35, 0.35 + cl * 0.4);
-      st.speed += (want - st.speed) * Math.min(1, dt * 2);
+      // stop and turn when the way is well off to one side, rather than walking into the wall
+      var want = head === null ? 0 : Math.min(1.35, 0.35 + cl * 0.4) * Math.max(0, 1 - Math.abs(dy) / 1.4);
+      st.speed += (want - st.speed) * Math.min(1, dt * 3);
       move = st.speed;
       st.look *= Math.exp(-dt * 0.6);
     } else {
@@ -1988,7 +2105,6 @@ void main(){
     if (shaft) drop = { shaft: shaft, t: 0, v: 4, from: [ax, az] };
     var moved = Math.hypot(st.x - ax, st.z - az);
     st.phase += moved * 4.2;
-    if (st.auto && dt > 0 && moved < move * dt * 0.25) st.retarget = 0;
   }
 
   var eyeFloor = 0, fall = 0;
