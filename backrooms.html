@@ -48,7 +48,7 @@ body { background: var(--bg); color: var(--fg); font-family: var(--font-ui); ove
 
 <canvas id="stage" aria-label="Endless yellow office rooms rendered in real time"></canvas>
 <div id="ctl"><button id="vhs" class="pill" type="button" aria-pressed="true">VHS</button><button id="crt" class="pill" type="button" aria-pressed="false">CRT</button><button id="mode" class="pill" type="button">Auto-wander</button></div>
-<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i></b><span>click to capture the mouse (Esc releases) or hold to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT</span></div>
+<div id="hud"><b>Level 0 &middot; seed <i id="seed" style="font-style:normal"></i><i id="pos" style="font-style:normal"></i></b><span>click to capture the mouse (Esc releases) or hold to look &middot; W A S D to walk &middot; shift to hurry &middot; space toggles auto-wander &middot; V toggles VHS &middot; C toggles CRT &middot; P shows position</span></div>
 <div id="err"></div>
 
 <script id="fs" type="x-shader/x-fragment">#version 300 es
@@ -131,16 +131,6 @@ uniform sampler2D uLight;
 uniform vec2 uLightOrg;               // metres from the origin to the map's corner
 float fillAt(vec2 q){ return texture(uLight, (q - uLightOrg) / 160.0).r; }
 float gFill = 1.0;                    // the value on the side the shaded surface faces
-// Every hall wall stands on its block's border, so inside a hall also look 0.6 m in from the border and take the darker:
-// otherwise the value from the far side of the wall seeps round corners as a bright seam.
-float fillFor(vec3 p, vec3 n){
-  vec2 q = p.xz + n.xz * 0.5;
-  float f = fillAt(q);
-  vec2 in_ = p.xz + n.xz * 0.02, zo = floor(in_ / 16.0) * 16.0;
-  if (zoneType(ivec2(floor(in_ / 16.0)) + uOrgC / 2) >= HALLR) f = min(f, fillAt(clamp(q, zo + 0.6, zo + 15.4)));
-  return f;
-}
-
 // ---------- geometry ----------
 // Set by walls(): the nearest surface is a wall that carries a chair rail. A whole 16 m stretch has one or none, so a
 // rail never stops partway along, and pillars, hallways, half walls and hall walls never get one.
@@ -153,7 +143,7 @@ void edgeD(vec3 p, int o, int li, int si, inout float best, inout float mat){
   ivec2 co = (o == 0) ? uOrgC : uOrgC.yx;
   vec2 pe = (o == 0) ? p.xz : p.zx;
   float along = pe.y - float(si - co.y) * C;
-  vec2 gap = max(vec2(abs(pe.x - float(li - co.x) * C) - 0.3, max(-along, along - C)), 0.0);
+  vec2 gap = max(vec2(abs(pe.x - float(li - co.x) * C) - 0.3, max(-along, along - C) - WT), 0.0);
   float reach = dot(gap, gap);
   if (reach > 0.0 && (best <= 0.0 || reach >= best * best)) return;
   uint uo = uint(o);
@@ -234,6 +224,9 @@ void edgeD(vec3 p, int o, int li, int si, inout float best, inout float mat){
   // a wall stopping just short of the next one leaves a slit too narrow to walk through: close it (same in the JS)
   if (u0 < 0.7) u0 = 0.0;
   if (u1 > C - 0.7) u1 = C;
+  // an end on a grid corner runs on by half a wall, so two walls meeting there fill the corner square (same in the JS)
+  if (u0 == 0.0) u0 = -WT;
+  if (u1 == C) u1 = C + WT;
   ivec2 org = (o == 0) ? uOrgC : uOrgC.yx;
   vec2 pl = (o == 0) ? p.xz : p.zx;
   float lc = float(li - org.x) * C;
@@ -484,7 +477,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   bool tall = L.y > 3.0;
   // low-ceiling lamps aren't fully shadowed (ceilings and bounce skip the test), so keep them out of places no light reaches
   if (!tall) on *= smoothstep(0.0, 0.6, gFill);
-  float ph = 1e10; float res = 1.0, t = 0.08 + (tall ? 0.04 : 0.14) * hf(ivec2(gl_FragCoord.xy), 7u); vec3 so = p + n * (tall ? (isCeil ? 0.3 : 0.1) : 0.04); float m;
+  float ph = 1e10; bool behind = false; float res = 1.0, t = 0.08 + (tall ? 0.04 : 0.14) * hf(ivec2(gl_FragCoord.xy), 7u); vec3 so = p + n * (tall ? (isCeil ? 0.3 : 0.1) : 0.04); float m;
   if (tall) { dv = L - vec3(0.0, 0.25, 0.0) - so; dl = length(dv); }
   vec3 sl = tall ? dv / dl : l;
   int nsh = gSoffit > 0.99 ? 0 : tall ? 80 : (!isCeil && on > 0.004) ? 12 : 0;   // very faint office lights skip it too, faded in smoothly below
@@ -502,7 +495,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
     // office samples are spread evenly along the ray, so they move smoothly from pixel to pixel: no rings, no grain
     if (!tall) t = mix(0.1, max(dl - 0.15, 0.1), float(k) / 11.0);
     float h = walls(so + sl * t, m);
-    if (tall && h < 0.0) { res = 0.0; break; }   // inside a wall: fully shadowed (the estimate below squares h and lost the sign)
+    if (tall && h < 0.0) { res = 0.0; behind = dot(so + sl * t - p, n) > 0.02; break; }   // behind: it hit some other wall, not the one we stand on   // inside a wall: fully shadowed (the estimate below squares h and lost the sign)
     float hs = h;
     if (tall) {   // when the nearest surface is the one we stand on, the ray is only skimming it: that is no occluder, and counting it made the shadow step with the sample spacing
       float own = dot(so + sl * t - p, n);
@@ -518,7 +511,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
       k += int(min(max((1.3 * h - cap * t) / (1.3 + cap), 0.0) / max((te - 0.1) / 11.0, 1e-4), 12.0));
     }
     if (tall && 7.0 * (h - (dl - t)) > dl) break;
-    if (res < 0.002) break;
+    if (res < 0.002) { behind = tall && h < 0.02 && dot(so + sl * t - p, n) > 0.02; break; }
     if (tall) {
       float cap7 = min(res, 1.0);
       t += clamp(h * 0.8, 0.03, max(0.12, min((7.0 * h - cap7 * t) / (7.0 + cap7), 0.5)));
@@ -528,7 +521,8 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
   float vis = clamp(res, 0.0, 1.0); vis = vis * vis * (3.0 - 2.0 * vis);
   if (tall && !isCeil && gSkim) {   // light skimming a wall grazes the wall itself, and the few march steps along it quantise into stair-step bands: fade to unshadowed there
     float gz = dot(n, l);
-    vis = mix(vis, 1.0, (1.0 - smoothstep(0.0, 0.45, gz)) * smoothstep(-0.12, 0.0, gz));
+    // ...but not where another wall is in the way and the place is dark, or a lamp next door shows through
+    vis = mix(vis, 1.0, (1.0 - smoothstep(0.0, 0.45, gz)) * smoothstep(-0.12, 0.0, gz) * (behind ? smoothstep(0.1, 0.5, gFill) : 1.0));
   }
     if (tall) vis = mix(vis, gSoffitVis, gSoffit); else vis = mix(vis, 1.0, gSoffit);
   float ndl = isCeil ? 0.0 : clamp((dot(n, l) + 0.6) / 1.6, 0.0, 1.0);
@@ -544,7 +538,7 @@ void addLight(vec4 fx, vec3 p, vec3 n, bool isCeil, inout vec3 direct, inout vec
 
 vec3 lighting(vec3 p, vec3 n, float ao, bool isCeil, float Hz){
   float hw = hallness(p), cn = corrness(p);
-  gFill = fillFor(p, n);
+  gFill = fillAt(p.xz + n.xz * 0.5);
   vec3 direct = vec3(0.0), bounce = vec3(0.0);
   // two sets of 3x3 lamps (the office grid, then the hallway lattice) in one loop, so the lamp code exists only once
   ivec2 l0 = ivec2(floor((p.x - LOX) / LX + 0.5), floor((p.z - LOZ) / LZ + 0.5)) + uOrgL;
@@ -1445,7 +1439,8 @@ void main(){
         var e = edgeC(o, li, si); if (!e) continue;
         var lc = li * C, sb = si * C;
         var pl0 = o === 0 ? x : z, pl1 = o === 0 ? z : x;
-        var qx = Math.abs(pl0 - lc) - e.wt, qy = Math.abs(pl1 - (sb + 0.5 * (e.u0 + e.u1))) - 0.5 * (e.u1 - e.u0);
+        var a0 = e.u0 === 0 ? -WT : e.u0, a1 = e.u1 === C ? C + WT : e.u1;   // corner squares, as in the shader
+        var qx = Math.abs(pl0 - lc) - e.wt, qy = Math.abs(pl1 - (sb + 0.5 * (a0 + a1))) - 0.5 * (a1 - a0);
         var d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0);
         if (e.uc >= 0) d = Math.max(d, e.w - Math.abs(pl1 - sb - e.uc));
         if (d < best) best = d;
@@ -1546,11 +1541,13 @@ void main(){
 
   // ---------- input ----------
   var keys = {}, dragging = false, lx = 0, ly = 0;
+  var showPos = false, posEl = document.getElementById("pos");   // for reporting where something looks wrong
   addEventListener("keydown", function (e) {
     var k = e.key.toLowerCase();
     if (k === " ") { setAuto(!st.auto); e.preventDefault(); return; }
     if (k === "v") { setVhs(!vhsOn); return; }
     if (k === "c") { setCrt(!crtOn); return; }
+    if (k === "p") { showPos = !showPos; if (!showPos) posEl.textContent = ""; hud.classList.remove("dim"); return; }
     keys[k] = true;
     if ("wasdqe".indexOf(k) >= 0 || k.indexOf("arrow") === 0) {
       if (st.auto) { st.yaw += st.look; st.look = 0; setAuto(false); }
@@ -1749,7 +1746,8 @@ void main(){
   var LN = 160, LSPREAD = 2.5, LFULL = 0.35;      // grid size in m; reach in m; share of lamps lit that counts as fully lit
   var lightTex = gl.createTexture(), lightBase = [NaN, NaN];
   var lv = new Float32Array(LN * LN), le = new Float32Array(LN * LN), gx = new Float32Array(LN * LN), gz = new Float32Array(LN * LN),
-      solid = new Uint8Array(LN * LN), lpix = new Uint8Array(4 * LN * LN);
+      solid = new Uint8Array(LN * LN), lpix = new Uint8Array(16 * LN * LN),
+      openX = new Uint8Array(LN * LN), openZ = new Uint8Array(LN * LN);   // which quarters of a square's side are open (bits 0-3)
   gl.activeTexture(gl.TEXTURE6);
   gl.bindTexture(gl.TEXTURE_2D, lightTex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1784,7 +1782,7 @@ void main(){
   }
   function* buildLight(bx, bz) {
     var i, j, k, x, z;
-    le.fill(0); gx.fill(1); gz.fill(1); solid.fill(0);
+    le.fill(0); solid.fill(0); openX.fill(15); openZ.fill(15);
     // office strips and hall downlights
     for (j = Math.floor((bz - 1.2) / 2.4); j * 2.4 + 1.2 < bz + LN; j++)
       for (i = Math.floor((bx - 0.8) / 3.2); i * 3.2 + 0.8 < bx + LN; i++) {
@@ -1812,25 +1810,27 @@ void main(){
       if (corrP(x, z, Math.floor(x / (2 * C)), Math.floor(z / (2 * C))) < 0) solid[j * LN + i] = 1;
     }
     yield;
-    // walls: how much of each square's side is left open (half walls let light over)
+    // walls: which parts of each square's side are left open (half walls let light over)
     for (var o = 0; o < 2; o++) {
       var bl = o ? bz : bx, bs = o ? bx : bz;
       for (var li = Math.ceil((bl + 1) / C); li * C < bl + LN; li++)
         for (var si = Math.floor(bs / C); si * C < bs + LN; si++) {
           var e = edgeC(o, li, si); if (!e || e.low) continue;
-          for (k = 0; k < C; k++) {
-            var s0 = si * C + k - bs; if (s0 < 0 || s0 >= LN) continue;
-            var a = Math.max(k, e.u0), b = Math.min(k + 1, e.u1), cover = Math.max(0, b - a);
-            if (e.uc >= 0) cover -= Math.max(0, Math.min(b, e.uc + e.w) - Math.max(a, e.uc - e.w));
+          for (k = 0; k < 4 * C; k++) {
+            var s0 = si * C + (k >> 2) - bs, t_ = (k + 0.5) / 4; if (s0 < 0 || s0 >= LN) continue;
+            if (t_ < e.u0 || t_ > e.u1 || (e.uc >= 0 && Math.abs(t_ - e.uc) < e.w)) continue;
             var at = li * C - bl - 1;
-            if (o) gz[at * LN + s0] *= 1 - cover; else gx[s0 * LN + at] *= 1 - cover;
+            if (o) openZ[at * LN + s0] &= ~(1 << (k & 3)); else openX[s0 * LN + at] &= ~(1 << (k & 3));
           }
         }
     }
+    var wallX = openX.slice(), wallZ = openZ.slice();   // walls only: the next loop also shuts the sides of solid squares
+    var ONES = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
     for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
       k = j * LN + i;
-      if (i === LN - 1 || solid[k] || solid[k + 1]) gx[k] = 0;
-      if (j === LN - 1 || solid[k] || solid[k + LN]) gz[k] = 0;
+      if (i === LN - 1 || solid[k] || solid[k + 1]) openX[k] = 0;
+      if (j === LN - 1 || solid[k] || solid[k + LN]) openZ[k] = 0;
+      gx[k] = ONES[openX[k]] / 4; gz[k] = ONES[openZ[k]] / 4;
     }
     yield;
     // even it out (over-relaxed sweeps)
@@ -1847,27 +1847,40 @@ void main(){
       }
     }
     yield;
-    // two texels a metre, blended only through open sides, so nothing bleeds across a wall
-    for (j = 0; j < LN; j++) for (i = 0; i < LN; i++) {
-      k = j * LN + i;
-      for (var q = 0; q < 4; q++) {
-        var sx = q & 1 ? 1 : -1, sz = q & 2 ? 1 : -1;
-        var okx = i + sx >= 0 && i + sx < LN, okz = j + sz >= 0 && j + sz < LN;
-        var v = lv[k];
-        if (solid[k]) {                              // inside a solid block: borrow from the open square beside it
-          v = Math.max(okx ? lv[k + sx] : 0, okz ? lv[k + sz * LN] : 0);
-        } else {
-          var cx_ = okx ? gx[sx > 0 ? k : k - 1] : 0, cz_ = okz ? gz[sz > 0 ? k : k - LN] : 0;
-          var vx = v + cx_ * ((okx ? lv[k + sx] : v) - v), vz = v + cz_ * ((okz ? lv[k + sz * LN] : v) - v);
-          v = 0.5625 * v + 0.1875 * (vx + vz) + 0.0625 * (vx + vz - v);
+    // Four texels a metre, blended only through open sides. The nearest ones to a wall line sit 0.125 m from it, inside
+    // the wall's thickness (0.16), so no surface ever picks up anything from the other side.
+    var NEAR = [0.375, 0.125, 0.125, 0.375], W = 4 * LN;
+    for (j = 0; j < LN; j++) {
+      if (j % 40 === 0) yield;
+      for (i = 0; i < LN; i++) {
+        k = j * LN + i;
+        for (var q = 0; q < 16; q++) {
+          var u = q & 3, t = q >> 2, sx = u > 1 ? 1 : -1, sz = t > 1 ? 1 : -1;
+          var okx = i + sx >= 0 && i + sx < LN, okz = j + sz >= 0 && j + sz < LN;
+          var v = lv[k];
+          if (solid[k]) {                            // inside a solid block: carry on the open square beside it, blended
+            v = 0;                                   // the same way, or the wall's foot shows the squares as blotches
+            if (okx && !solid[k + sx] && (wallX[sx > 0 ? k : k - 1] >> t & 1)) {   // never through a wall
+              var m = k + sx; v = lv[m];
+              if (okz && (openZ[sz > 0 ? m : m - LN] >> u & 1)) v += NEAR[t] * (lv[m + sz * LN] - v);
+            } else if (okz && !solid[k + sz * LN] && (wallZ[sz > 0 ? k : k - LN] >> u & 1)) {
+              var m2 = k + sz * LN; v = lv[m2];
+              if (okx && (openX[sx > 0 ? m2 : m2 - 1] >> t & 1)) v += NEAR[u] * (lv[m2 + sx] - v);
+            }
+          } else {
+            var ox_ = okx && (openX[sx > 0 ? k : k - 1] >> t & 1), oz_ = okz && (openZ[sz > 0 ? k : k - LN] >> u & 1);
+            var dx_ = ox_ ? NEAR[u] * (lv[k + sx] - v) : 0, dz_ = oz_ ? NEAR[t] * (lv[k + sz * LN] - v) : 0;
+            v += dx_ + dz_;
+          }
+          lpix[(4 * j + t) * W + 4 * i + u] = Math.round(255 * Math.max(0, Math.min(1, v / LFULL)));
         }
-        lpix[(2 * j + (q >> 1)) * 2 * LN + 2 * i + (q & 1)] = Math.round(255 * Math.max(0, Math.min(1, v / LFULL)));
       }
     }
+    yield;
     lightBase = [bx, bz];
     gl.activeTexture(gl.TEXTURE6);
     gl.bindTexture(gl.TEXTURE_2D, lightTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2 * LN, 2 * LN, 0, gl.RED, gl.UNSIGNED_BYTE, lpix);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 4 * LN, 4 * LN, 0, gl.RED, gl.UNSIGNED_BYTE, lpix);
     gl.activeTexture(gl.TEXTURE0);
   }
 
@@ -2010,6 +2023,7 @@ void main(){
     gl.uniform1f(U.uTime, tsec);
     gl.uniform3f(U.uPos, lxm, 1.62 + eyeFloor + bob - Math.max(dip, 0), lzm);
     gl.uniform2f(U.uAng, st.yaw + (st.auto ? st.look : 0) + sway, st.pitch);
+    if (showPos) posEl.textContent = " \u00b7 x " + st.x.toFixed(2) + "  z " + st.z.toFixed(2) + "  yaw " + (st.yaw + (st.auto ? st.look : 0)).toFixed(2) + "  pitch " + st.pitch.toFixed(2);
     gl.uniform2i(U.uOrgC, orgC[0], orgC[1]);
     gl.uniform2i(U.uOrgL, (orgC[0] / 2) * 5, (orgC[1] / 3) * 10);
     gl.uniform2i(U.uOrgT, orgC[0] * 10, orgC[1] * 10);
